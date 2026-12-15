@@ -47,15 +47,19 @@ A pinned process that cannot be watched stays pinned and does not count towards 
 - the early return when another connection remains;
 - stopping the idle timer on a reconnection.
 
-Aborting a timer does not stop one that has already woken. tokio cancels a task only once the poll that is running completes, and a woken timer is blocked on the tokens' std mutex, which is not an await point. So a timer from an earlier close can get the lock after a reconnection and a second close, when `conns == 0` again. The idle timer therefore also checks that it is still the entry's latest (`Entry::idle_generation`), as well as `conns == 0`. Without that check, the old timer disposed of the token at its own deadline, 17–90 µs after the last close instead of the idle time (#96). Go's `disposeIfIdle` and acwbroker's Rust copy (`acwbroker-core`) still have the race (acra_client#817).
+Aborting a timer does not stop one that has already woken. tokio cancels a task only once the poll that is running completes, and a woken timer is blocked on the tokens' std mutex, which is not an await point. So a timer from an earlier close can get the lock after a reconnection and a second close, when `conns == 0` again. The idle timer therefore also checks that it is still the entry's latest (`Entry::idle_generation`), as well as `conns == 0`. Without that check, the old timer disposed of the token at its own deadline, 17–90 µs after the last close instead of the idle time (#96). Go's `disposeIfIdle` has the race. acwbroker's Rust copy (`acwbroker-core`) checks that the timer is still the entry's current one, as here (acra_client#817).
 
 The other tasks the tokens abort are not exposed to it, since each re-checks a state that does not come back. The expiry timer checks `first_at.is_none()`. A launch watch's `launch_gone` returns once `first_at` is set, after recording `launched_gone`, which changes nothing once the token is used. A pin watch is aborted only by disposal, after which its entry is gone (read on #96).
 
-`tests/tokens.rs` reaches the race on the real clock. A `Hold` holds the tokens' lock during a grace claim until the idle timer has woken and waits for it:
-- With the reconnection closed at once, the old timer must not dispose early. That needs the reconnection's lock release to win against the waiting timer, so the test repeats it 10 times. Without the generation check it disposed early in 8 to 10 of the 10 runs.
+`tests/tokens.rs` reaches the race on a paused clock. A `Hold` holds the tokens' lock during a grace claim on another thread. The test moves the clock to the idle timer's deadline only once the `Hold` is called, so the claim always has the lock before the timer is due. The `Hold` waits until the test has moved the clock, then `WOKEN_TIMER_REACHES_THE_LOCK` (300 ms) of real time for the woken timer to block on the lock, and returns:
+- With the reconnection closed at once, the old timer must not dispose early. That needs the reconnection's lock release to win against the waiting timer, so the test repeats it 10 times.
 - With the reconnection kept open, the old timer must leave it alone. That order is fixed, and only the `conns == 0` check holds it.
 
-Removing either check, or never bumping the generation, turned a test red (measured on #96).
+That wait is the one real-time wait left. When it is too short, the reconnection aborts the timer before it runs, and the race is not reached: the test passes without testing it, and cannot fail for it. The claiming thread enters the runtime, since tokio's `Instant::now()` outside a runtime reads the real clock, not the paused one (tokio 1.54.1, `src/time/clock.rs`).
+
+Removing either check, or never bumping the generation, turned a test red (measured on #96). Measured again on #112 on Windows 11, with each test binary run 16 at a time and about 10 other agents on the machine: without the generation check the first test failed 64 of 64 runs; without `conns == 0` the second failed 64 of 64; never bumping the generation, the first failed 64 of 64; unchanged, each passed 200 of 200.
+
+On the real clock with 4 worker threads these tests failed now and then. Of 80 runs, 8 at a time, 3 failed: the claiming thread started 339–636 ms after the close, past the 300 ms idle, so the timer had disposed of the token and the claim was refused `UnknownToken`. The check for an early disposal, after a 75 ms sleep, ran up to 330 ms after the close, past the next deadline.
 
 Disposal tells each live connection of the token to end its upstream. The relay then sends the upstream `SSH_MSG_DISCONNECT` (`BY_APPLICATION`). Go closes the upstream connection without one. The token and the credential are zeroed as the entry drops.
 
