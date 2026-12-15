@@ -16,14 +16,17 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::{BoxRng, HostKey};
 use crate::connection::{ChannelId, ChannelInfo, Channels, Step};
-use crate::event::{Action, Closed, DisconnectReason, Error, Event, PasswordRequest, Phase};
+use crate::event::{
+    Action, Closed, DisconnectReason, Error, Event, KeyboardInteractiveRequest, PasswordRequest,
+    Phase,
+};
 use crate::handshake::{Handshake, KexInitRecord};
 use crate::key::PrivateKey;
 
 use allowed::{Stage, Verdict};
 use packet::{Cipher, OpenError};
 pub(crate) use userauth::Method;
-use userauth::{AfterFailure, ClientAuth, KeyAttempt, ServerAuth};
+use userauth::{AfterFailure, Awaiting, ClientAuth, KeyAttempt, ServerAuth};
 use version::{Line, VersionError};
 
 const USERAUTH: &str = "ssh-userauth";
@@ -271,6 +274,18 @@ impl Transport {
         self.send_ext_info = send;
     }
 
+    pub(crate) fn set_auth_methods(&mut self, password: bool, keyboard_interactive: bool) {
+        if let Some(auth) = self.auth.as_mut() {
+            auth.methods = [
+                (password, userauth::PASSWORD),
+                (keyboard_interactive, userauth::KEYBOARD_INTERACTIVE),
+            ]
+            .into_iter()
+            .filter_map(|(offer, m)| offer.then_some(m))
+            .collect();
+        }
+    }
+
     pub(crate) fn set_preference(&mut self, preference: Option<Preference>) {
         self.preference = preference;
     }
@@ -327,24 +342,36 @@ impl Transport {
                     self.drain();
                 }
             }
-            Event::AuthAccepted if self.auth_pending() => {
+            Event::AuthAccepted if self.verdict_due() => {
                 self.end_pending();
                 self.send(&Message::UserauthSuccess(UserauthSuccess::default()));
-                self.stage = Stage::Connected;
+                self.settle(Stage::Connected);
                 self.phase = Phase::Connected;
                 self.drain();
             }
-            Event::AuthRejected if self.auth_pending() => {
-                self.end_pending();
-                self.auth_failed("password");
+            Event::AuthRejected if self.verdict_due() => {
+                let method = self.end_pending();
+                self.auth_failed(method);
                 self.drain();
             }
             Event::AuthRefused {
                 reason,
                 description,
-            } if self.auth_pending() => {
+            } if self.verdict_due() => {
                 self.end_pending();
                 self.close_as_requested(reason, description);
+            }
+            Event::AuthInfoRequest(request)
+                if self
+                    .auth
+                    .as_ref()
+                    .is_some_and(|a| a.awaiting == Awaiting::Round) =>
+            {
+                if let Some(a) = self.auth.as_mut() {
+                    a.awaiting = Awaiting::Answers(request.prompts.len());
+                }
+                self.send_payload(&userauth::info_request_payload(request));
+                self.drain();
             }
             Event::HostKeyAccepted if self.host_key_pending.is_some() => {
                 let pending = self.host_key_pending.take().expect("checked");
@@ -411,7 +438,11 @@ impl Transport {
     }
 
     fn auth_pending(&self) -> bool {
-        self.auth.as_ref().is_some_and(|a| a.pending)
+        self.auth.as_ref().is_some_and(ServerAuth::pending)
+    }
+
+    fn verdict_due(&self) -> bool {
+        self.auth.as_ref().is_some_and(ServerAuth::verdict_due)
     }
 
     /// Whether received input waits for a verdict from the consumer.
@@ -495,10 +526,14 @@ impl Transport {
         std::mem::take(&mut self.actions)
     }
 
-    fn end_pending(&mut self) {
-        if let Some(a) = self.auth.as_mut() {
-            a.pending = false;
-        }
+    fn end_pending(&mut self) -> &'static str {
+        let a = self
+            .auth
+            .as_mut()
+            .expect("only a server has a pending attempt");
+        let method = a.pending_method();
+        a.awaiting = Awaiting::Request;
+        method
     }
 
     pub(crate) fn disconnect(
@@ -708,10 +743,23 @@ impl Transport {
 
     /// The stage outside any exchange under way.
     fn settled_stage(&self) -> Stage {
-        match self.stage {
-            Stage::KexEcdh | Stage::NewKeys if self.first_kex_done => self.after_kex,
-            s => s,
+        if self.exchanging() {
+            self.after_kex
+        } else {
+            self.stage
         }
+    }
+
+    fn settle(&mut self, stage: Stage) {
+        if self.exchanging() {
+            self.after_kex = stage;
+        } else {
+            self.stage = stage;
+        }
+    }
+
+    fn exchanging(&self) -> bool {
+        self.first_kex_done && matches!(self.stage, Stage::KexEcdh | Stage::NewKeys)
     }
 
     /// The bytes received (`incoming`) or sent under one key before keys are exchanged again: the
@@ -806,6 +854,9 @@ impl Transport {
         }
         if n == number::USERAUTH_INFO_REQUEST {
             return self.on_info_request(payload);
+        }
+        if n == number::USERAUTH_INFO_RESPONSE {
+            return self.on_info_response(payload);
         }
         let message = match Message::decode(payload) {
             Ok(m) => m,
@@ -1118,10 +1169,24 @@ impl Transport {
     }
 
     fn on_userauth_request(&mut self, payload: &[u8]) {
+        if self
+            .auth
+            .as_ref()
+            .is_some_and(ServerAuth::attempts_exhausted)
+        {
+            return self.fail(DisconnectReason::PROTOCOL_ERROR, Error::TooManyAuthAttempts);
+        }
         let request = match userauth::request(payload) {
             Ok(r) => r,
             Err(e) => return self.fail(DisconnectReason::PROTOCOL_ERROR, Error::Decode(e)),
         };
+        if self
+            .auth
+            .as_ref()
+            .is_some_and(|a| matches!(a.awaiting, Awaiting::Answers(_)))
+        {
+            self.end_attempt_unjudged();
+        }
         let Some(auth) = self.auth.as_mut() else {
             return self.fail(
                 DisconnectReason::PROTOCOL_ERROR,
@@ -1137,19 +1202,51 @@ impl Transport {
                 Error::ServiceNotAvailable,
             );
         }
-        if request.method != "password" {
+        if !auth.methods.contains(&request.method) {
             return self.auth_failed(request.method);
         }
-        match userauth::password(request.method_data) {
-            Ok(password) => {
-                auth.pending = true;
-                self.actions.push(Action::PasswordRequest(PasswordRequest {
-                    user: request.user.to_vec(),
-                    password,
-                }));
-            }
+        let user = request.user.to_vec();
+        let action = if request.method == userauth::PASSWORD {
+            userauth::password(request.method_data).map(|password| {
+                auth.awaiting = Awaiting::PasswordVerdict;
+                Action::PasswordRequest(PasswordRequest { user, password })
+            })
+        } else {
+            userauth::keyboard_interactive(request.method_data).map(|()| {
+                auth.awaiting = Awaiting::Round;
+                Action::KeyboardInteractiveRequest(KeyboardInteractiveRequest { user })
+            })
+        };
+        match action {
+            Ok(action) => self.actions.push(action),
             Err(e) => self.fail(DisconnectReason::PROTOCOL_ERROR, Error::Decode(e)),
         }
+    }
+
+    fn on_info_response(&mut self, payload: &[u8]) {
+        let Some(auth) = self.auth.as_mut() else {
+            return self.unexpected(number::USERAUTH_INFO_RESPONSE);
+        };
+        let Awaiting::Answers(questions) = auth.awaiting else {
+            return self.unexpected(number::USERAUTH_INFO_RESPONSE);
+        };
+        match userauth::info_response_answers(payload, questions) {
+            Ok(response) => {
+                auth.awaiting = Awaiting::Round;
+                self.actions.push(Action::InfoResponse(response));
+            }
+            Err(_) => {
+                self.end_attempt_unjudged();
+                self.auth_failed(userauth::KEYBOARD_INTERACTIVE);
+            }
+        }
+    }
+
+    fn end_attempt_unjudged(&mut self) {
+        if let Some(auth) = self.auth.as_mut() {
+            auth.awaiting = Awaiting::Request;
+        }
+        self.actions.push(Action::KeyboardInteractiveFailed);
     }
 
     fn auth_failed(&mut self, method: &str) {
@@ -1160,7 +1257,7 @@ impl Transport {
         if let AfterFailure::TooManyFailures = after {
             return self.fail(DisconnectReason::PROTOCOL_ERROR, Error::TooManyAuthFailures);
         }
-        let methods = userauth::METHODS.iter().map(|m| (*m).to_owned()).collect();
+        let methods = auth.methods.iter().map(|m| (*m).to_owned()).collect();
         self.send(&Message::UserauthFailure(UserauthFailure::new(
             methods, false,
         )));

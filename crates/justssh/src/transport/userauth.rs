@@ -4,7 +4,7 @@
 use justssh_wire::{DecodeError, Reader, Writer, number};
 use zeroize::Zeroizing;
 
-use crate::event::{InfoRequest, Prompt};
+use crate::event::{InfoRequest, InfoResponse, Prompt};
 use crate::key::PrivateKey;
 
 /// Authentication attempts of any outcome after which the server disconnects.
@@ -13,17 +13,25 @@ pub(crate) const MAX_ATTEMPTS: u32 = 128;
 /// The service user authentication grants access to.
 pub(crate) const CONNECTION: &str = "ssh-connection";
 
-/// The methods offered in `SSH_MSG_USERAUTH_FAILURE`.
-pub(crate) const METHODS: &[&str] = &["password"];
+pub(crate) const PASSWORD: &str = "password";
+pub(crate) const KEYBOARD_INTERACTIVE: &str = "keyboard-interactive";
 
-/// Attempt counters, and whether a verdict is awaited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Awaiting {
+    Request,
+    PasswordVerdict,
+    Round,
+    Answers(usize),
+}
+
 pub(crate) struct ServerAuth {
     /// Failed attempts that end the connection once reached; 0 is no limit.
     max_tries: u32,
     failures: u32,
     attempts: u32,
     none_count: u32,
-    pub(crate) pending: bool,
+    pub(crate) methods: Vec<&'static str>,
+    pub(crate) awaiting: Awaiting,
 }
 
 /// What a failed attempt leads to.
@@ -43,8 +51,28 @@ impl ServerAuth {
             failures: 0,
             attempts: 0,
             none_count: 0,
-            pending: false,
+            methods: Vec::new(),
+            awaiting: Awaiting::Request,
         }
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        matches!(self.awaiting, Awaiting::PasswordVerdict | Awaiting::Round)
+    }
+
+    pub(crate) fn verdict_due(&self) -> bool {
+        self.pending() || matches!(self.awaiting, Awaiting::Answers(_))
+    }
+
+    pub(crate) fn pending_method(&self) -> &'static str {
+        match self.awaiting {
+            Awaiting::PasswordVerdict => PASSWORD,
+            _ => KEYBOARD_INTERACTIVE,
+        }
+    }
+
+    pub(crate) fn attempts_exhausted(&self) -> bool {
+        self.attempts >= MAX_ATTEMPTS
     }
 
     /// Counts a request with `method` before it is judged.
@@ -62,7 +90,7 @@ impl ServerAuth {
         }
         if self.max_tries > 0 && self.failures >= self.max_tries {
             AfterFailure::TooManyFailures
-        } else if self.attempts >= MAX_ATTEMPTS {
+        } else if self.attempts_exhausted() {
             AfterFailure::FailureThenTooManyAttempts
         } else {
             AfterFailure::Failure
@@ -101,6 +129,42 @@ pub(crate) fn password(method_data: &[u8]) -> Result<Zeroizing<Vec<u8>>, DecodeE
     Ok(password)
 }
 
+pub(crate) fn keyboard_interactive(method_data: &[u8]) -> Result<(), DecodeError> {
+    let mut r = Reader::new(method_data);
+    r.string()?;
+    r.string()?;
+    r.finish()
+}
+
+pub(crate) fn info_request_payload(request: &InfoRequest) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(number::USERAUTH_INFO_REQUEST)
+        .string(&request.name)
+        .string(&request.instruction)
+        .string(b"")
+        .u32(u32::try_from(request.prompts.len()).expect("more than u32::MAX prompts"));
+    for p in &request.prompts {
+        w.string(&p.text).bool(p.echo);
+    }
+    w.into_bytes()
+}
+
+pub(crate) fn info_response_answers(
+    payload: &[u8],
+    questions: usize,
+) -> Result<InfoResponse, DecodeError> {
+    let mut r = Reader::new(payload.get(1..).ok_or(DecodeError::Empty)?);
+    if usize::try_from(r.u32()?) != Ok(questions) {
+        return Err(DecodeError::InvalidValue);
+    }
+    let mut answers = Vec::with_capacity(questions);
+    for _ in 0..questions {
+        answers.push(Zeroizing::new(r.string()?.to_vec()));
+    }
+    r.finish()?;
+    Ok(InfoResponse { answers })
+}
+
 /// A client authentication method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Method {
@@ -114,8 +178,8 @@ impl Method {
     fn name(self) -> &'static str {
         match self {
             Method::None => "none",
-            Method::Password => "password",
-            Method::KeyboardInteractive => "keyboard-interactive",
+            Method::Password => PASSWORD,
+            Method::KeyboardInteractive => KEYBOARD_INTERACTIVE,
             Method::PublicKey => PUBLICKEY,
         }
     }

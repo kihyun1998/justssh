@@ -19,17 +19,25 @@ pub enum Event<'a> {
     Connected,
     /// Bytes from the peer, split anywhere.
     Received(&'a [u8]),
-    /// The consumer accepts the pending [`Action::PasswordRequest`].
+    /// The consumer accepts the pending attempt: the [`Action::PasswordRequest`], or the
+    /// keyboard-interactive attempt of the last [`Action::KeyboardInteractiveRequest`], also
+    /// while the client still owes the answers to a round.
     AuthAccepted,
-    /// The consumer rejects the pending [`Action::PasswordRequest`].
+    /// The consumer rejects the pending attempt; it counts as one failure, however many rounds
+    /// it had.
     AuthRejected,
-    /// The consumer refuses the pending [`Action::PasswordRequest`]: the connection ends at
-    /// once with `SSH_MSG_DISCONNECT` carrying `reason` and `description` as given, and the
-    /// attempt is not counted as a failure.
+    /// The consumer refuses the pending attempt: the connection ends at once with
+    /// `SSH_MSG_DISCONNECT` carrying `reason` and `description` as given, and the attempt is
+    /// not counted as a failure.
     AuthRefused {
         reason: DisconnectReason,
         description: &'a str,
     },
+    /// The consumer answers the pending [`Action::KeyboardInteractiveRequest`] or
+    /// [`Action::InfoResponse`] with another round of questions, sent as
+    /// `SSH_MSG_USERAUTH_INFO_REQUEST` (RFC 4256 §3.2); the client's answers come back as
+    /// [`Action::InfoResponse`].
+    AuthInfoRequest(&'a InfoRequest),
     /// The consumer accepts the host key of the pending [`Action::VerifyHostKey`].
     HostKeyAccepted,
     /// The consumer rejects the host key of the pending [`Action::VerifyHostKey`]; the
@@ -49,6 +57,21 @@ pub enum Action {
     /// consumer answers with [`Event::AuthAccepted`], [`Event::AuthRejected`] or
     /// [`Event::AuthRefused`].
     PasswordRequest(PasswordRequest),
+    /// A client asks to authenticate with keyboard-interactive (RFC 4256). Nothing further is
+    /// processed until the consumer answers with a round, [`Event::AuthInfoRequest`], or a
+    /// verdict, [`Event::AuthAccepted`], [`Event::AuthRejected`] or [`Event::AuthRefused`].
+    KeyboardInteractiveRequest(KeyboardInteractiveRequest),
+    /// The client's answers to the last round of keyboard-interactive questions. Nothing further
+    /// is processed until the consumer answers with another round or a verdict, as for
+    /// [`Action::KeyboardInteractiveRequest`].
+    InfoResponse(InfoResponse),
+    /// The keyboard-interactive attempt ended without the consumer's verdict, and the consumer
+    /// gives none on it. Either the client's answers did not match the last round, which counts
+    /// as one failure against `max_auth_tries` and is answered with `SSH_MSG_USERAUTH_FAILURE`
+    /// unless that ends the connection (RFC 4256 §3.4), or the
+    /// client sent a new request in their place, which abandons the attempt without counting it
+    /// or answering it (RFC 4252 §5); the new request follows.
+    KeyboardInteractiveFailed,
     /// The server's host key blob, its signature over the exchange hash verified: the
     /// certificate when a certificate algorithm was negotiated, of which only the key has been
     /// used. Nothing further is processed until the consumer answers with
@@ -153,6 +176,49 @@ impl fmt::Debug for PasswordRequest {
     }
 }
 
+/// A keyboard-interactive authentication attempt (RFC 4256 §3.1).
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct KeyboardInteractiveRequest {
+    pub(crate) user: Vec<u8>,
+}
+
+impl KeyboardInteractiveRequest {
+    /// The user name, as sent.
+    pub fn user(&self) -> &[u8] {
+        &self.user
+    }
+}
+
+/// A client's answers to a round of keyboard-interactive questions (RFC 4256 §3.4).
+#[non_exhaustive]
+pub struct InfoResponse {
+    pub(crate) answers: Vec<Zeroizing<Vec<u8>>>,
+}
+
+impl InfoResponse {
+    /// The answers, as sent, one for each question of the round in order.
+    pub fn answers(&self) -> &[Zeroizing<Vec<u8>>] {
+        &self.answers
+    }
+
+    /// The answers, to pass on, such as to [`Client::answer_prompts`](crate::Client::answer_prompts).
+    pub fn into_answers(self) -> Vec<Zeroizing<Vec<u8>>> {
+        self.answers
+    }
+}
+
+impl fmt::Debug for InfoResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InfoResponse")
+            .field(
+                "answers",
+                &format_args!("<{} redacted>", self.answers.len()),
+            )
+            .finish()
+    }
+}
+
 /// A keyboard-interactive information request (RFC 4256 §3.2), its strings as sent and
 /// unfiltered.
 #[non_exhaustive]
@@ -164,6 +230,15 @@ pub struct InfoRequest {
 }
 
 impl InfoRequest {
+    /// A round to send with [`Event::AuthInfoRequest`].
+    pub fn new(name: Vec<u8>, instruction: Vec<u8>, prompts: Vec<Prompt>) -> Self {
+        InfoRequest {
+            name,
+            instruction,
+            prompts,
+        }
+    }
+
     pub fn name(&self) -> &[u8] {
         &self.name
     }
@@ -187,6 +262,11 @@ pub struct Prompt {
 }
 
 impl Prompt {
+    /// A question; `echo` tells the client whether the answer may be shown as it is typed.
+    pub fn new(text: Vec<u8>, echo: bool) -> Self {
+        Prompt { text, echo }
+    }
+
     pub fn text(&self) -> &[u8] {
         &self.text
     }

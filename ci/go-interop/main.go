@@ -76,6 +76,7 @@ func main() {
 	rejectHex := fs.String("rejecthex", "", "hex message the server refuses channels with (server)")
 	openRefused := fs.Bool("openrefused", false, "open a session channel, print how it was refused (client)")
 	nameHex := fs.String("namehex", "", "hex name of a global request, channel type and channel request the client sends, each wanting success (client)")
+	kbdint := fs.String("kbdint", "", "authenticate with keyboard-interactive instead of a password, answering each question with this prefix and the question (client)")
 	_ = fs.Parse(os.Args[2:])
 	algorithms := ssh.Config{
 		KeyExchanges:   list(*kex),
@@ -97,7 +98,7 @@ func main() {
 	case "client":
 		var name []byte
 		if name, err = hex.DecodeString(*nameHex); err == nil {
-			err = connect(*addr, algorithms, list(*hostKeyAlgs), *requests, string(name), *printHostKey, *openRefused)
+			err = connect(*addr, algorithms, list(*hostKeyAlgs), *requests, string(name), *printHostKey, *openRefused, *kbdint)
 		}
 	case "hostkey":
 		err = writeHostKey(*keyType, *out)
@@ -253,7 +254,7 @@ func serve(algorithms ssh.Config, hostKeys string, stay bool, reject string) err
 	return sconn.Close()
 }
 
-func connect(addr string, algorithms ssh.Config, hostKeyAlgs []string, requests int, name string, printHostKey, openRefused bool) error {
+func connect(addr string, algorithms ssh.Config, hostKeyAlgs []string, requests int, name string, printHostKey, openRefused bool, kbdint string) error {
 	hostKeyCallback := ssh.InsecureIgnoreHostKey()
 	if printHostKey {
 		hostKeyCallback = func(_ string, _ net.Addr, key ssh.PublicKey) error {
@@ -267,6 +268,15 @@ func connect(addr string, algorithms ssh.Config, hostKeyAlgs []string, requests 
 		User:              "alice",
 		Auth:              []ssh.AuthMethod{ssh.Password("pw")},
 		HostKeyCallback:   hostKeyCallback,
+	}
+	if kbdint != "" {
+		config.Auth = []ssh.AuthMethod{ssh.KeyboardInteractive(func(_, _ string, questions []string, _ []bool) ([]string, error) {
+			answers := make([]string, len(questions))
+			for i, q := range questions {
+				answers[i] = kbdint + q
+			}
+			return answers, nil
+		})}
 	}
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {

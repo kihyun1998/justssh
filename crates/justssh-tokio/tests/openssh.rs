@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use justssh::requests::{self, Env, ExitStatus, PtyReq};
 use justssh::{
-    Closed, DisconnectReason, EcdsaCurve, Error, HostKey, Phase, PrivateKey, Server, ServerConfig,
-    ServerConfigBuilder, Zeroizing,
+    Closed, DisconnectReason, EcdsaCurve, Error, HostKey, InfoRequest, Phase, PrivateKey, Prompt,
+    Server, ServerConfig, ServerConfigBuilder, Zeroizing,
 };
-use justssh_tokio::{Accepted, Deadlines, Session, Verdict};
+use justssh_tokio::{Accepted, AuthRequest, Deadlines, Session, Verdict};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::sync::Notify;
@@ -84,6 +84,144 @@ async fn ssh_with(port: u16, password: &str, options: &[&str]) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+async fn ssh_keyboard_interactive(port: u16) -> String {
+    let known_hosts = std::env::temp_dir().join(format!("justssh-known-hosts-{port}"));
+    let askpass =
+        std::env::temp_dir().join(format!("justssh-askpass-kbd-{port}-{}", std::process::id()));
+    std::fs::write(
+        &askpass,
+        format!("#!/bin/sh\nprintf '{ANSWER}%s\\n' \"$1\"\n"),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let ssh = std::env::var("JUSTSSH_SSH").unwrap_or_else(|_| "ssh".to_owned());
+    let output = timeout(
+        LIMIT,
+        Command::new(ssh)
+            .args(["-vvv", "-F", "none", "-p", &port.to_string()])
+            .args(["-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10"])
+            .arg("-o")
+            .arg(format!("UserKnownHostsFile={}", known_hosts.display()))
+            .args(["-o", "PreferredAuthentications=keyboard-interactive"])
+            .args(["-o", "NumberOfPasswordPrompts=1"])
+            .env("SSH_ASKPASS", &askpass)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("DISPLAY", ":0")
+            .stdin(Stdio::null())
+            .args([login().as_str(), "true"])
+            .output(),
+    )
+    .await
+    .expect("ssh did not finish")
+    .expect("could not run ssh");
+    let _ = std::fs::remove_file(&known_hosts);
+    let _ = std::fs::remove_file(&askpass);
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+async fn accept_keyboard_interactive(
+    rounds: Vec<InfoRequest>,
+) -> (u16, JoinHandle<Result<(Vec<u8>, Vec<Vec<u8>>), String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut server = Server::new(config(|b| b.password(false).keyboard_interactive(true)));
+        let accepted = justssh_tokio::accept(stream, &mut server, &Deadlines::new(), move |r| {
+            let rounds = rounds.clone();
+            async move {
+                let AuthRequest::KeyboardInteractive(r, mut challenge) = r else {
+                    return Verdict::Reject;
+                };
+                let mut heard = Vec::new();
+                for round in rounds {
+                    let Some(response) = challenge.ask(round).await else {
+                        return Verdict::Reject;
+                    };
+                    heard.extend(response.into_answers().into_iter().map(|a| a.to_vec()));
+                }
+                Verdict::Accept((r.user().to_vec(), heard))
+            }
+        })
+        .await;
+        match accepted {
+            Ok(Accepted::Authenticated { value, .. }) => Ok(value),
+            other => Err(format!("{other:?}")),
+        }
+    });
+    (port, task)
+}
+
+const ANSWER: &str = "answer:";
+const KBD_USER: &str = "srv1@10.0.0.5:22";
+
+fn login() -> String {
+    format!("{KBD_USER}@127.0.0.1")
+}
+
+fn asked_as(prompt: &Prompt) -> Vec<u8> {
+    [format!("{ANSWER}({}) ", login()).as_bytes(), prompt.text()].concat()
+}
+
+#[tokio::test]
+async fn openssh_authenticates_with_one_keyboard_interactive_round() {
+    let round = InfoRequest::new(
+        Vec::new(),
+        Vec::new(),
+        vec![Prompt::new(b"Password: ".to_vec(), false)],
+    );
+    let (port, task) = accept_keyboard_interactive(vec![round.clone()]).await;
+    let log = ssh_keyboard_interactive(port).await;
+    assert!(
+        log.contains("Authenticated to 127.0.0.1") && log.contains("keyboard-interactive"),
+        "not authenticated:\n{log}"
+    );
+    let accepted = timeout(LIMIT, task).await.unwrap().unwrap();
+    assert_eq!(
+        accepted.unwrap(),
+        (
+            KBD_USER.as_bytes().to_vec(),
+            vec![asked_as(&round.prompts()[0])]
+        )
+    );
+}
+
+#[tokio::test]
+async fn openssh_authenticates_through_several_keyboard_interactive_rounds() {
+    let rounds = vec![
+        InfoRequest::new(
+            b"upstream".to_vec(),
+            b"two questions".to_vec(),
+            vec![
+                Prompt::new(b"Password: ".to_vec(), false),
+                Prompt::new(b"OTP: ".to_vec(), true),
+            ],
+        ),
+        InfoRequest::new(
+            Vec::new(),
+            Vec::new(),
+            vec![Prompt::new(b"PIN: ".to_vec(), false)],
+        ),
+    ];
+    let (port, task) = accept_keyboard_interactive(rounds.clone()).await;
+    let log = ssh_keyboard_interactive(port).await;
+    assert!(
+        log.contains("Authenticated to 127.0.0.1"),
+        "not authenticated:\n{log}"
+    );
+    let accepted = timeout(LIMIT, task).await.unwrap().unwrap();
+    let answered: Vec<_> = rounds
+        .iter()
+        .flat_map(|r| r.prompts())
+        .map(asked_as)
+        .collect();
+    assert_eq!(accepted.unwrap().1, answered);
+}
+
 /// The accepted value, or how the connection closed before authentication.
 type Outcome = (std::io::Result<Result<String, Closed>>, Server);
 
@@ -105,6 +243,9 @@ async fn accept_one_with(
         let (stream, _) = listener.accept().await.unwrap();
         let mut server = Server::new(config);
         let accepted = justssh_tokio::accept(stream, &mut server, &Deadlines::new(), |req| {
+            let AuthRequest::Password(req) = req else {
+                panic!("{req:?}");
+            };
             let gate = gate.clone();
             async move {
                 if let Some(gate) = gate {
@@ -489,7 +630,7 @@ async fn serve_output(config: ServerConfig) -> (u16, JoinHandle<()>) {
         let (stream, _) = listener.accept().await.unwrap();
         let mut server = Server::new(config);
         let accepted = justssh_tokio::accept(stream, &mut server, &Deadlines::new(), |r| {
-            let ok = r.password() == PASSWORD.as_bytes();
+            let ok = matches!(&r, AuthRequest::Password(r) if r.password() == PASSWORD.as_bytes());
             async move {
                 if ok {
                     Verdict::Accept(())
@@ -626,7 +767,7 @@ async fn record_requests(status: u32) -> (u16, JoinHandle<Vec<(String, Vec<u8>)>
         let (stream, _) = listener.accept().await.unwrap();
         let mut server = Server::new(config(|b| b));
         let accepted = justssh_tokio::accept(stream, &mut server, &Deadlines::new(), |r| {
-            let ok = r.password() == PASSWORD.as_bytes();
+            let ok = matches!(&r, AuthRequest::Password(r) if r.password() == PASSWORD.as_bytes());
             async move {
                 if ok {
                     Verdict::Accept(())

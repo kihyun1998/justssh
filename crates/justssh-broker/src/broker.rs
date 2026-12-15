@@ -16,7 +16,9 @@ use justssh::{
     Action, ChannelId, Client, ClientConfig, Closed, DisconnectReason, Endpoint, Error,
     InfoRequest, OpenFailureReason, Phase, ReplyToken, RequestToken, Server, Zeroizing,
 };
-use justssh_tokio::{Accepted, AuthMethod, ClientHandler, Connected, Deadlines, Session, Verdict};
+use justssh_tokio::{
+    Accepted, AuthMethod, AuthRequest, ClientHandler, Connected, Deadlines, Session, Verdict,
+};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, sleep_until, timeout};
@@ -116,6 +118,9 @@ async fn connection(
     let remote = stream.local_addr().unwrap_or(addr);
     let (io, kex) = Recorded::new(stream);
     let accepted = justssh_tokio::accept(io, &mut server, &deadlines, |request| {
+        let AuthRequest::Password(request) = request else {
+            unreachable!("the broker offers only password authentication: {request:?}");
+        };
         let caller = probe(addr, remote);
         let verdict = caller.verdict(tokens.app());
         let grant = tokens.authorize(request.password(), request.user(), &caller);

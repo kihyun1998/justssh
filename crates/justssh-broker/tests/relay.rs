@@ -15,7 +15,9 @@ use justssh_broker::caller::Caller;
 use justssh_broker::log::Log;
 use justssh_broker::tokens::{Config, Tokens};
 use justssh_broker::{broker, issue};
-use justssh_tokio::{Accepted, AuthMethod, ClientHandler, Connected, Deadlines, Session};
+use justssh_tokio::{
+    Accepted, AuthMethod, AuthRequest, ClientHandler, Connected, Deadlines, Session,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
@@ -71,7 +73,7 @@ async fn upstream_connection(stream: TcpStream, seen: Seen) {
     );
     let Ok(Accepted::Authenticated { io, events, .. }) =
         justssh_tokio::accept(stream, &mut server, &Deadlines::new(), |r| {
-            let ok = r.user() == USER && r.password() == SECRET;
+            let ok = matches!(&r, AuthRequest::Password(r) if r.user() == USER && r.password() == SECRET);
             async move {
                 if ok {
                     justssh_tokio::Verdict::Accept(())

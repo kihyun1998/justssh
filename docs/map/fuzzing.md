@@ -28,7 +28,8 @@ An input that crashed a target is kept in `fuzz/regressions/<target>/`, as bytes
 - channel data before key exchange, and during a re-exchange;
 - an unknown number after authentication;
 - a `USERAUTH_REQUEST` after it, to a server and to a client;
-- 60 and 61 after it.
+- 60 and 61 after it;
+- 61 to a server in authentication with no keyboard-interactive round out.
 
 `.github/workflows/fuzz.yml` fuzzes each file in `fuzz/fuzz_targets/` for 300 s every night and on demand, keeping its corpus in the Actions cache and uploading a crashing input. It is not a pull-request gate.
 
