@@ -71,7 +71,7 @@ pub enum Action {
     /// unless that ends the connection (RFC 4256 §3.4), or the
     /// client sent a new request in their place, which abandons the attempt without counting it
     /// or answering it (RFC 4252 §5); the new request follows.
-    KeyboardInteractiveFailed,
+    KeyboardInteractiveEnded,
     /// The server's host key blob, its signature over the exchange hash verified: the
     /// certificate when a certificate algorithm was negotiated, of which only the key has been
     /// used. Nothing further is processed until the consumer answers with

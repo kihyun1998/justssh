@@ -772,7 +772,7 @@ fn input_piling_up_while_answers_await_a_verdict_ends_the_connection() {
 fn failed_attempts(actions: &[Action]) -> usize {
     actions
         .iter()
-        .filter(|a| matches!(a, Action::KeyboardInteractiveFailed))
+        .filter(|a| matches!(a, Action::KeyboardInteractiveEnded))
         .count()
 }
 

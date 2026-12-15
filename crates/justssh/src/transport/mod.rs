@@ -1246,7 +1246,7 @@ impl Transport {
         if let Some(auth) = self.auth.as_mut() {
             auth.awaiting = Awaiting::Request;
         }
-        self.actions.push(Action::KeyboardInteractiveFailed);
+        self.actions.push(Action::KeyboardInteractiveEnded);
     }
 
     fn auth_failed(&mut self, method: &str) {

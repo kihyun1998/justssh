@@ -137,7 +137,7 @@ where
             Action::PasswordRequest(request) => sorted.pending = Some(Ok(request)),
             Action::KeyboardInteractiveRequest(request) => sorted.pending = Some(Err(request)),
             Action::InfoResponse(response) => sorted.answers = Some(response),
-            Action::KeyboardInteractiveFailed => {}
+            Action::KeyboardInteractiveEnded => {}
             Action::Closed(c) => sorted.closed = Some(c),
             other => events.push(other),
         }
@@ -230,7 +230,7 @@ where
         };
         if actions
             .iter()
-            .any(|a| matches!(a, Action::KeyboardInteractiveFailed))
+            .any(|a| matches!(a, Action::KeyboardInteractiveEnded))
         {
             return Ok(Judged::Failed(actions));
         }
