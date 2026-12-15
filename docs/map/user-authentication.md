@@ -84,7 +84,7 @@ The extensions are kept for the whole connection, where x/crypto/ssh frees its m
 
 ## Secrets leave in one allocation
 
-A password request and a keyboard-interactive response are written into a zeroizing buffer of their final size (`SecretPayload`), so growing leaves no copy, and `Cipher::seal` encrypts that payload's copy in place. Banners, prompt texts, names and instructions are kept as bytes, unfiltered: a server can put terminal escapes in them, which OpenSSH strips (`stravis`) and x/crypto/ssh does not. x/crypto/ssh turns them into Go strings, which never fail.
+A password request and a keyboard-interactive response are written into a zeroizing buffer of their final size (`SecretPayload`), so growing leaves no copy, and `Cipher::seal` encrypts that payload's copy in place, also when it is sent after a key re-exchange it waited for (`transport-handshake.md`, #109). That nothing else is left is read from the types and the code, not measured: no test reads freed memory, as with RSA blinding above. Banners, prompt texts, names and instructions are kept as bytes, unfiltered: a server can put terminal escapes in them, which OpenSSH strips (`stravis`) and x/crypto/ssh does not. x/crypto/ssh turns them into Go strings, which never fail.
 
 Nothing bounds the keyboard-interactive rounds of one attempt: a server may send `INFO_REQUEST` after every answer, and the broker answers each prompt with the password. One request of 256 KiB holds about 52k empty prompts, parsed in 2 ms with a 2.6 MB peak (measured on #7). x/crypto/ssh loops the same way; only a deadline on `Phase::Auth` ends it.
 

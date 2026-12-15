@@ -4,7 +4,7 @@ pub mod certs;
 use core::convert::Infallible;
 
 use justssh::{Action, Client, ClientConfig, Closed, Event, HostKey, Phase, Server, ServerConfig};
-use justssh_wire::{KexInit, Message, UserauthRequest};
+use justssh_wire::{KexInit, Message, UserauthRequest, Writer, number};
 
 /// A deterministic generator for tests (splitmix64). Not for production use.
 pub struct TestRng(pub u64);
@@ -36,6 +36,29 @@ impl rand_core::TryRng for TestRng {
 impl rand_core::TryCryptoRng for TestRng {}
 
 pub const HOST_SEED: [u8; 32] = [7; 32];
+
+/// A server and a client, both waiting for the client's first authentication request.
+pub fn at_auth() -> (Server, Client) {
+    let (mut server, mut client) = (server(), client());
+    let (s, c) = pump(&mut server, &mut client, usize::MAX);
+    assert!(s.closed.is_none() && c.closed.is_none());
+    assert_eq!(client.phase(), Phase::Auth);
+    (server, client)
+}
+
+/// `SSH_MSG_USERAUTH_INFO_REQUEST` (RFC 4256 §3.2).
+pub fn info_request(name: &[u8], instruction: &[u8], prompts: &[(&[u8], bool)]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(number::USERAUTH_INFO_REQUEST)
+        .string(name)
+        .string(instruction)
+        .string(b"")
+        .u32(prompts.len() as u32);
+    for (text, echo) in prompts {
+        w.string(text).bool(*echo);
+    }
+    w.into_bytes()
+}
 
 pub fn server() -> Server {
     server_with(|b| b)
