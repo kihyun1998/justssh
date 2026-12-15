@@ -59,7 +59,7 @@ That wait is the one real-time wait left. When it is too short, the reconnection
 
 Removing either check, or never bumping the generation, turned a test red (measured on #96). Measured again on #112 on Windows 11, with each test binary run 16 at a time and about 10 other agents on the machine: without the generation check the first test failed 64 of 64 runs; without `conns == 0` the second failed 64 of 64; never bumping the generation, the first failed 64 of 64; unchanged, each passed 200 of 200.
 
-Before #112 these tests ran on the real clock with 4 worker threads, and failed now and then. Of 80 runs, 8 at a time, 3 failed: the claiming thread started 339–636 ms after the close, past the 300 ms idle, so the timer had disposed of the token and the claim was refused `UnknownToken`. The check for an early disposal, after a 75 ms sleep, ran up to 330 ms after the close, past the next deadline.
+On the real clock with 4 worker threads these tests failed now and then. Of 80 runs, 8 at a time, 3 failed: the claiming thread started 339–636 ms after the close, past the 300 ms idle, so the timer had disposed of the token and the claim was refused `UnknownToken`. The check for an early disposal, after a 75 ms sleep, ran up to 330 ms after the close, past the next deadline.
 
 Disposal tells each live connection of the token to end its upstream. The relay then sends the upstream `SSH_MSG_DISCONNECT` (`BY_APPLICATION`). Go closes the upstream connection without one. The token and the credential are zeroed as the entry drops.
 
