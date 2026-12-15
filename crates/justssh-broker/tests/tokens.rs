@@ -610,16 +610,23 @@ async fn a_reconnection_inside_the_idle_window_keeps_the_credential() {
 
 #[derive(Default)]
 struct GatedHold {
-    gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    gate: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     watches: Mutex<Vec<oneshot::Sender<()>>>,
 }
+
+const WOKEN_TIMER_REACHES_THE_LOCK: Duration = Duration::from_millis(300);
 
 impl Hold for GatedHold {
     fn hold(&self, pid: u32) -> Result<Held, String> {
         if pid == SECURECRT
-            && let Some(gate) = self.gate.lock().unwrap().take()
+            && let Some(entered) = self.gate.lock().unwrap().take()
         {
-            let _ = gate.recv();
+            let called = Instant::now();
+            entered.send(()).unwrap();
+            while Instant::now() == called {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(WOKEN_TIMER_REACHES_THE_LOCK);
         }
         let (tx, held) = Held::channel();
         self.watches.lock().unwrap().push(tx);
@@ -627,60 +634,66 @@ impl Hold for GatedHold {
     }
 }
 
-fn reconnect_past_a_woken_idle_timer(idle: Duration, keep: bool) -> (Bench, Option<Grant>) {
-    let (release, gate) = std::sync::mpsc::channel();
+async fn reconnect_past_a_woken_idle_timer(idle: Duration, keep: bool) -> (Bench, Option<Grant>) {
+    let (entered, reconnecting) = std::sync::mpsc::channel();
     let hold = Arc::new(GatedHold::default());
-    *hold.gate.lock().unwrap() = Some(gate);
     let b = Bench::with(|c| {
         c.idle = idle;
         c.peer.hold = Some(hold.clone());
     });
+    *hold.gate.lock().unwrap() = Some(entered);
     let t = b.issue();
     drop(b.connect(&t, &out_of_tree(PUTTY)));
     let (tokens, token) = (b.tokens.clone(), t.to_string());
+    let runtime = tokio::runtime::Handle::current();
     let reconnect = std::thread::spawn(move || {
+        let _clock = runtime.enter();
         let g = tokens
             .authorize(token.as_bytes(), USER, &out_of_tree(SECURECRT))
             .expect("a claim inside the grace");
         assert_eq!(g.admission, Admission::Grace);
         keep.then_some(g)
     });
-    std::thread::sleep(2 * idle);
-    release.send(()).unwrap();
+    while reconnecting
+        .recv_timeout(Duration::from_millis(10))
+        .is_err()
+    {
+        if reconnect.is_finished() {
+            reconnect.join().unwrap();
+            panic!("the reconnection returned without reaching its hold");
+        }
+    }
+    b.at(idle).await;
     (b, reconnect.join().unwrap())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn an_idle_timer_that_woke_before_a_reconnection_leaves_the_next_close_its_full_idle() {
     let idle = Duration::from_millis(300);
-    let mut early = 0;
     for _ in 0..10 {
-        let (b, _) = reconnect_past_a_woken_idle_timer(idle, false);
-        std::thread::sleep(idle / 4);
-        if b.tokens.is_empty() {
-            early += 1;
-        }
-        std::thread::sleep(idle * 3 / 2);
+        let (b, _) = reconnect_past_a_woken_idle_timer(idle, false).await;
+        b.at(2 * idle - Duration::from_millis(1)).await;
+        assert_eq!(
+            b.tokens.len(),
+            1,
+            "disposed of before the idle time after the last close"
+        );
+        b.at(2 * idle).await;
         assert_eq!(
             b.tokens.len(),
             0,
             "the last close never disposed of the token"
         );
     }
-    assert_eq!(
-        early, 0,
-        "disposed of before the idle time after the last close"
-    );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn an_idle_timer_that_woke_before_a_reconnection_leaves_the_open_connection_alone() {
     let idle = Duration::from_millis(300);
-    let (b, g) = reconnect_past_a_woken_idle_timer(idle, true);
-    std::thread::sleep(idle / 4);
+    let (b, g) = reconnect_past_a_woken_idle_timer(idle, true).await;
     assert_eq!(b.tokens.len(), 1, "disposed of with a connection open");
     drop(g);
-    std::thread::sleep(idle * 3 / 2);
+    b.at(2 * idle).await;
     assert_eq!(b.tokens.len(), 0);
 }
 
