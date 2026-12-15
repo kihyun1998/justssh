@@ -224,6 +224,57 @@ fn a_rekey_during_authentication_holds_the_request_until_it_is_done() {
 }
 
 #[test]
+fn a_rekey_during_keyboard_interactive_holds_the_answers_until_it_is_done() {
+    let (mut server, mut client) = at_auth();
+    server.set_raw_receive(true);
+    let asked = to_server(&mut server, client.auth_keyboard_interactive());
+    assert!(matches!(asked[..], [Action::RawReceived(_)]), "{asked:?}");
+    let prompted = to_client(
+        &mut client,
+        server.send_raw(&info_request(b"", b"", &[(b"Password: ", false)])),
+    );
+    assert!(
+        matches!(prompted[..], [Action::KeyboardInteractive(_)]),
+        "{prompted:?}"
+    );
+    server.set_raw_receive(false);
+
+    let mut up = client.rekey();
+    let answered = client.answer_prompts(vec![Zeroizing::new(b"pw".to_vec())]);
+    assert!(answered.is_empty(), "{answered:?}");
+    up.extend(answered);
+    let mut verdicts = 0;
+    while !up.is_empty() {
+        let mut down = Vec::new();
+        for a in std::mem::take(&mut up) {
+            match a {
+                Action::Write(b) => down.extend(server.process(Event::Received(&b))),
+                Action::VerifyHostKey { .. } => verdicts += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        for a in down {
+            let Action::Write(b) = a else { panic!("{a:?}") };
+            up.extend(client.process(Event::Received(&b)));
+        }
+    }
+    assert_eq!(verdicts, 1);
+
+    let accepted = client.process(Event::HostKeyAccepted);
+    let [Action::Write(newkeys), Action::Write(answers)] = &accepted[..] else {
+        panic!("{accepted:?}")
+    };
+    let done = server.process(Event::Received(newkeys));
+    assert!(closed(&done).is_none(), "{done:?}");
+    server.set_raw_receive(true);
+    let got = server.process(Event::Received(answers));
+    let Some(Action::RawReceived(response)) = got.first() else {
+        panic!("{got:?}")
+    };
+    assert_eq!(response[..], [61, 0, 0, 0, 1, 0, 0, 0, 2, b'p', b'w']);
+}
+
+#[test]
 fn a_connection_message_after_the_peers_kexinit_ends_the_connection() {
     let (mut server, mut client) = authenticated_pair();
     let kexinit = client.rekey();

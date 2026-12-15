@@ -5,21 +5,10 @@ mod common;
 
 use common::*;
 use justssh::{Action, Client, Closed, DisconnectReason, Error, Event, Phase, Server, Zeroizing};
-use justssh_wire::{
-    ExtInfo, Message, UserauthBanner, UserauthFailure, UserauthSuccess, Writer, number,
-};
+use justssh_wire::{ExtInfo, Message, UserauthBanner, UserauthFailure, UserauthSuccess, number};
 
 fn secret(b: &[u8]) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(b.to_vec())
-}
-
-/// A server and a client, both waiting for the client's first authentication request.
-fn at_auth() -> (Server, Client) {
-    let (mut server, mut client) = (server(), client());
-    let (s, c) = pump(&mut server, &mut client, usize::MAX);
-    assert!(s.closed.is_none() && c.closed.is_none());
-    assert_eq!(client.phase(), Phase::Auth);
-    (server, client)
 }
 
 /// What the client did with `payloads` sent raw by the server.
@@ -65,20 +54,6 @@ fn failure(actions: &[Action]) -> Option<(Vec<String>, bool)> {
         } => Some((methods.clone(), *partial_success)),
         _ => None,
     })
-}
-
-/// `SSH_MSG_USERAUTH_INFO_REQUEST` (RFC 4256 §3.2).
-fn info_request(name: &[u8], instruction: &[u8], prompts: &[(&[u8], bool)]) -> Vec<u8> {
-    let mut w = Writer::new();
-    w.u8(number::USERAUTH_INFO_REQUEST)
-        .string(name)
-        .string(instruction)
-        .string(b"")
-        .u32(prompts.len() as u32);
-    for (text, echo) in prompts {
-        w.string(text).bool(*echo);
-    }
-    w.into_bytes()
 }
 
 /// A raw-mode server and a client that has asked for keyboard-interactive.

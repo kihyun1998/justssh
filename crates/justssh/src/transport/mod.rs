@@ -148,8 +148,9 @@ pub(crate) struct Transport {
     kexinit_sent: bool,
     /// The stage to return to once the exchange under way ends.
     after_kex: Stage,
-    /// Payloads sent while an exchange is under way, sent in order once it ends.
-    held: Vec<Vec<u8>>,
+    /// Packets sent while an exchange is under way, framed but not sealed, sealed and sent in order
+    /// once it ends.
+    held: Vec<Zeroizing<Vec<u8>>>,
     /// Payload bytes received and sent under the keys now in use.
     in_bytes: u64,
     out_bytes: u64,
@@ -241,7 +242,7 @@ impl Transport {
     /// Sends `payload` as one packet, whatever it holds.
     #[cfg(feature = "test-support")]
     pub(crate) fn send_raw(&mut self, payload: &[u8]) -> Vec<Action> {
-        self.seal_and_write(payload);
+        self.seal_and_write_framed(framed(payload));
         std::mem::take(&mut self.actions)
     }
 
@@ -545,12 +546,13 @@ impl Transport {
     /// Sends the payload after [`packet::HEADER`] bytes of `packet`, or holds it until the
     /// exchange under way ends when RFC 4253 §7.1 does not allow it during one: anything but
     /// messages 1 to 4, `SSH_MSG_EXT_INFO` and 20 to 49.
-    fn send_framed(&mut self, packet: Vec<u8>) {
+    fn send_framed(&mut self, mut packet: Vec<u8>) {
         if self.kexinit_sent && !matches!(packet[packet::HEADER], 1..=4 | 7 | 20..=49) {
             if self.held.len() >= MAX_HELD {
+                packet.zeroize();
                 return self.fail(DisconnectReason::PROTOCOL_ERROR, Error::ExchangeBacklog);
             }
-            self.held.push(packet[packet::HEADER..].to_vec());
+            self.held.push(Zeroizing::new(packet));
             return;
         }
         self.seal_and_write_framed(packet);
@@ -559,12 +561,9 @@ impl Transport {
         }
     }
 
-    fn seal_and_write(&mut self, payload: &[u8]) {
-        self.seal_and_write_framed(framed(payload));
-    }
-
-    fn seal_and_write_framed(&mut self, packet: Vec<u8>) {
+    fn seal_and_write_framed(&mut self, mut packet: Vec<u8>) {
         if self.out_since_keys > u64::from(u32::MAX) {
+            packet.zeroize();
             if self.phase != Phase::Closed {
                 self.close(Closed::Local {
                     reason: DisconnectReason::PROTOCOL_ERROR,
@@ -1307,8 +1306,8 @@ impl Transport {
         if first && self.role == Role::Client {
             self.send(&Message::ServiceRequest(ServiceRequest::new(USERAUTH)));
         }
-        for payload in std::mem::take(&mut self.held) {
-            self.seal_and_write(&payload);
+        for mut packet in std::mem::take(&mut self.held) {
+            self.seal_and_write_framed(std::mem::take(&mut *packet));
         }
         let steps = self.channels.resume();
         self.run(steps);
