@@ -6,7 +6,13 @@ How the libFuzzer targets in `fuzz/` check the wire decoders and the transport's
 
 `fuzz/` is a cargo-fuzz crate of its own (an empty `[workspace]`), as justrdp keeps its fuzzing (justrdp ADR-0008), so its nightly libFuzzer build never touches the ordinary one. What each target checks lives in `fuzz/src/lib.rs`, and the targets in `fuzz/fuzz_targets/` only hand libFuzzer's input to it:
 - `wire` decodes the input as a transport message and as each typed request (`justssh::requests`), and whatever decodes must decode again, to the same value, from its own encoding.
-- `transport` reads its first byte as where to put one side of a connection, the rest as messages to send it (each a byte of length less one, then the payload). The six places are a server or a client before key exchange (plaintext packets), in user authentication, and after it (packets from a real peer through `send_raw`).
+- `transport` reads its first byte as where to put one side of a connection, the rest as messages to send it (each a byte of length less one, then the payload, at most 256 of them). The six places are a server or a client before key exchange (plaintext packets), in user authentication, and after it (packets from a real peer through `send_raw`).
+
+## The consumer, played from the input
+
+The server in user authentication offers `password` and `keyboard-interactive`, and the target answers what it asks the consumer. After a message that leaves a `PasswordRequest`, a `KeyboardInteractiveRequest` or an `InfoResponse`, the next input byte is the consumer's answer: `% 4` of 0 sends a round of `/ 4 % 4` questions where a round may follow, 1 accepts, 3 refuses, anything else rejects. Without that byte the target stops, since the server would wait. An acceptance must leave the server connected and a refusal must close it; both are checked beside the three checks below. This is what lets fuzz input reach a server's `INFO_RESPONSE` parsing, a new request abandoning a round, and the cap of 128 attempts checked when a request arrives; that cap needs more than 128 messages, which is why the target takes up to 256. While a round is out the server also takes 61, and a 50 or 61 ends the round in the target's view; a server that kept taking 61 after that is caught (measured by leaving the answers owed after a mismatch in `transport/mod.rs`: the kept mismatch input then fails the target).
+
+The target returns what the receiving side asked or reported, its writes left out, so `fuzz_regressions.rs` can assert that a kept input still reaches a round, not only that it passes.
 
 ## What the transport target checks, and what it cannot
 
@@ -19,6 +25,8 @@ It follows the side's state only as far as it can: a `KEXINIT` that does not end
 
 It cannot tell a wrong `Accept` in the table from a right one. `Transport::dispatch` refuses any message it has no handler for, so the connection ends either way. Measured on #14: letting `allowed.rs` accept `USERAUTH_SUCCESS` at a server, or channel messages before authentication, leaves the target green. The table test in `allowed.rs` turns red on both. The table test checks the table; the target checks the behaviour around it, and the panics and hangs in the handlers.
 
+It gives a verdict only when the server asks the consumer, so a verdict given while the client owes a keyboard-interactive round's answers is not fuzzed; `crates/justssh/tests/auth.rs` covers it.
+
 Known means what `transport-handshake.md` says it means: the numbers the wire crate decodes, and 60, which the transport reads by the method in progress. So after authentication 60 ends the connection at either side, as settled on #34, and 61 is answered with `UNIMPLEMENTED`; both are checked.
 
 ## Regressions, and where it runs
@@ -29,7 +37,8 @@ An input that crashed a target is kept in `fuzz/regressions/<target>/`, as bytes
 - an unknown number after authentication;
 - a `USERAUTH_REQUEST` after it, to a server and to a client;
 - 60 and 61 after it;
-- 61 to a server in authentication with no keyboard-interactive round out.
+- 61 to a server in authentication with no keyboard-interactive round out;
+- a keyboard-interactive round answered and accepted, answers that do not match the round, a round abandoned by a new request, and abandoned rounds reaching the attempt cap, each also asserted by what it reaches.
 
 `.github/workflows/fuzz.yml` fuzzes each file in `fuzz/fuzz_targets/` for 300 s every night and on demand, keeping its corpus in the Actions cache and uploading a crashing input. It is not a pull-request gate.
 
