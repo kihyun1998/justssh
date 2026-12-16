@@ -3,17 +3,32 @@
 
 use std::future::Future;
 use std::num::NonZeroU32;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use justssh::{
     Action, Client, ClientConfig, Closed, DisconnectReason, Error, Event, HostKey, InfoRequest,
-    Phase, Server, ServerConfig, Zeroizing,
+    Phase, Prompt, Server, ServerConfig, ServerConfigBuilder, Zeroizing,
 };
-use justssh_tokio::{Accepted, AuthMethod, ClientHandler, Connected, Deadlines, Verdict};
-use tokio::io::{AsyncReadExt, DuplexStream};
+use justssh_tokio::{
+    Accepted, AuthMethod, AuthRequest, ClientHandler, Connected, Deadlines, Verdict,
+};
+use justssh_wire::{Message, UserauthRequest, Writer, number};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
 fn config() -> ServerConfig {
-    ServerConfig::builder(HostKey::ed25519_from_seed(Zeroizing::new([7; 32]))).build()
+    builder().build()
+}
+
+fn kbd_config() -> ServerConfig {
+    builder().password(false).keyboard_interactive(true).build()
+}
+
+fn builder() -> ServerConfigBuilder {
+    ServerConfig::builder(HostKey::ed25519_from_seed(Zeroizing::new([7; 32])))
 }
 
 /// How `accept` on `io` ended under a 200 ms deadline on authentication, failing the test if it
@@ -267,4 +282,475 @@ async fn a_refusal_that_comes_after_the_auth_deadline_ends_in_the_deadline() {
             phase: Phase::Auth,
         }
     );
+}
+
+#[derive(Default)]
+struct Answering {
+    rounds: Vec<InfoRequest>,
+    short: bool,
+    stall: Option<Duration>,
+}
+
+impl ClientHandler for Answering {
+    async fn check_host_key(&mut self, _key: &[u8]) -> bool {
+        true
+    }
+
+    async fn answer(&mut self, request: &InfoRequest) -> Vec<Zeroizing<Vec<u8>>> {
+        if let Some(stall) = self.stall {
+            tokio::time::sleep(stall).await;
+        }
+        self.rounds.push(request.clone());
+        let mut answers: Vec<_> = request
+            .prompts()
+            .iter()
+            .map(|p| Zeroizing::new([ANSWER, p.text()].concat()))
+            .collect();
+        if self.short {
+            answers.pop();
+        }
+        answers
+    }
+}
+
+const ANSWER: &[u8] = b"answer:";
+
+fn rounds() -> Vec<InfoRequest> {
+    vec![
+        InfoRequest::new(
+            b"upstream".to_vec(),
+            b"enter both".to_vec(),
+            vec![
+                Prompt::new(b"Password: ".to_vec(), false),
+                Prompt::new(b"OTP: ".to_vec(), true),
+            ],
+        ),
+        InfoRequest::new(
+            Vec::new(),
+            Vec::new(),
+            vec![Prompt::new(b"again: ".to_vec(), false)],
+        ),
+    ]
+}
+
+struct KeyboardInteractiveRun {
+    accepted: std::io::Result<Accepted<DuplexStream, ()>>,
+    heard: Vec<Vec<Vec<u8>>>,
+    connected: std::io::Result<Connected<DuplexStream>>,
+    handler: Answering,
+    took: Duration,
+}
+
+async fn keyboard_interactive_run(
+    deadlines: Deadlines,
+    handler: Answering,
+    round_limit: Option<Duration>,
+) -> KeyboardInteractiveRun {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(async move {
+        let config = kbd_config();
+        let mut server = Server::new(config);
+        let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = heard.clone();
+        let start = tokio::time::Instant::now();
+        let accepted = justssh_tokio::accept(server_io, &mut server, &deadlines, move |request| {
+            let heard = record.clone();
+            async move {
+                let AuthRequest::KeyboardInteractive(request, mut challenge) = request else {
+                    return Verdict::Reject;
+                };
+                assert_eq!(request.user(), b"alice");
+                for round in rounds() {
+                    let asked = match round_limit {
+                        Some(limit) => {
+                            match tokio::time::timeout(limit, challenge.ask(round)).await {
+                                Ok(asked) => asked,
+                                Err(_) => return refuse().await,
+                            }
+                        }
+                        None => challenge.ask(round).await,
+                    };
+                    let Some(response) = asked else {
+                        return Verdict::Reject;
+                    };
+                    heard.lock().unwrap().push(
+                        response
+                            .answers()
+                            .iter()
+                            .map(|a| a.to_vec())
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                Verdict::Accept(())
+            }
+        })
+        .await;
+        let took = start.elapsed();
+        let heard = heard.lock().unwrap().clone();
+        (accepted, heard, took)
+    });
+    let mut client = Client::new(ClientConfig::builder(b"alice").build());
+    let mut handler = handler;
+    let connected = tokio::time::timeout(
+        Duration::from_secs(10),
+        justssh_tokio::connect(
+            client_io,
+            &mut client,
+            &Deadlines::new(),
+            &[AuthMethod::KeyboardInteractive],
+            &mut handler,
+        ),
+    )
+    .await
+    .expect("connect is still waiting");
+    let (accepted, heard, took) = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("accept is still waiting")
+        .unwrap();
+    KeyboardInteractiveRun {
+        accepted,
+        heard,
+        connected,
+        handler,
+        took,
+    }
+}
+
+#[tokio::test]
+async fn keyboard_interactive_rounds_reach_the_client_and_their_answers_the_callback() {
+    let KeyboardInteractiveRun {
+        accepted,
+        heard,
+        connected,
+        handler,
+        ..
+    } = keyboard_interactive_run(Deadlines::new(), Answering::default(), None).await;
+    assert!(
+        matches!(accepted, Ok(Accepted::Authenticated { .. })),
+        "{accepted:?}"
+    );
+    assert!(
+        matches!(connected, Ok(Connected::Authenticated { .. })),
+        "{connected:?}"
+    );
+    assert_eq!(handler.rounds, rounds());
+    let answered: Vec<Vec<_>> = rounds()
+        .iter()
+        .map(|r| {
+            r.prompts()
+                .iter()
+                .map(|p| [ANSWER, p.text()].concat())
+                .collect()
+        })
+        .collect();
+    assert_eq!(heard, answered);
+}
+
+#[tokio::test]
+async fn a_connection_ending_while_answers_are_awaited_ends_accept_without_the_verdict() {
+    let handler = Answering {
+        short: true,
+        ..Answering::default()
+    };
+    let KeyboardInteractiveRun {
+        accepted, heard, ..
+    } = keyboard_interactive_run(Deadlines::new(), handler, None).await;
+    assert!(
+        matches!(
+            accepted,
+            Ok(Accepted::Closed(Closed::Peer {
+                phase: Phase::Auth,
+                ..
+            }))
+        ),
+        "{accepted:?}"
+    );
+    assert!(heard.is_empty(), "{heard:?}");
+}
+
+#[tokio::test]
+async fn a_deadline_passing_while_answers_are_awaited_ends_accept() {
+    let handler = Answering {
+        stall: Some(Duration::from_secs(2)),
+        ..Answering::default()
+    };
+    let deadlines = Deadlines::new().phase(Phase::Auth, Duration::from_millis(500));
+    let KeyboardInteractiveRun {
+        accepted, heard, ..
+    } = keyboard_interactive_run(deadlines, handler, None).await;
+    match accepted {
+        Ok(Accepted::Closed(closed)) => assert_eq!(
+            closed,
+            Closed::Local {
+                reason: DisconnectReason::BY_APPLICATION,
+                error: Error::DeadlineExceeded,
+                phase: Phase::Auth,
+            }
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(heard.is_empty(), "{heard:?}");
+}
+
+#[tokio::test]
+async fn a_verdict_given_while_the_client_owes_answers_ends_the_attempt_at_once() {
+    let handler = Answering {
+        stall: Some(Duration::from_secs(3)),
+        ..Answering::default()
+    };
+    let run =
+        keyboard_interactive_run(Deadlines::new(), handler, Some(Duration::from_millis(300))).await;
+    match run.accepted {
+        Ok(Accepted::Closed(closed)) => assert_eq!(
+            closed,
+            Closed::Requested {
+                reason: DisconnectReason::BY_APPLICATION,
+                phase: Phase::Auth,
+            }
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(run.took < Duration::from_secs(2), "{:?}", run.took);
+    assert!(run.heard.is_empty(), "{:?}", run.heard);
+}
+
+async fn drive(
+    io: &mut DuplexStream,
+    client: &mut Client,
+    mut actions: Vec<Action>,
+    done: impl Fn(&Client, &[Action]) -> bool,
+) -> Vec<Action> {
+    let mut buf = vec![0; 1 << 16];
+    let mut seen = Vec::new();
+    loop {
+        let mut next = Vec::new();
+        for action in actions {
+            match action {
+                Action::Write(bytes) => io.write_all(&bytes).await.unwrap(),
+                Action::VerifyHostKey { .. } => next.extend(client.process(Event::HostKeyAccepted)),
+                other => seen.push(other),
+            }
+        }
+        if !next.is_empty() {
+            actions = next;
+            continue;
+        }
+        if done(client, &seen) {
+            return seen;
+        }
+        let n = io.read(&mut buf).await.unwrap();
+        assert!(n > 0, "the server closed the stream; saw {seen:?}");
+        actions = client.process(Event::Received(&buf[..n]));
+    }
+}
+
+async fn in_place_of_answers(
+    in_place: impl FnOnce(&mut Client) -> Vec<Action>,
+) -> (Vec<Action>, Accepted<DuplexStream, ()>, u32) {
+    let (server_io, mut io) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(async move {
+        let config = kbd_config();
+        let mut server = Server::new(config);
+        let mut attempts = 0;
+        let accepted =
+            justssh_tokio::accept(server_io, &mut server, &Deadlines::new(), |request| {
+                attempts += 1;
+                let first = attempts == 1;
+                async move {
+                    let AuthRequest::KeyboardInteractive(_, mut challenge) = request else {
+                        return Verdict::Reject;
+                    };
+                    if !first {
+                        return Verdict::Accept(());
+                    }
+                    match challenge.ask(rounds().remove(0)).await {
+                        Some(_) => Verdict::Accept(()),
+                        None => Verdict::Reject,
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        (accepted, attempts)
+    });
+    let client_side = async {
+        let mut client = Client::new(ClientConfig::builder(b"alice").build());
+        let first = client.process(Event::Connected);
+        drive(&mut io, &mut client, first, |c, _| c.phase() == Phase::Auth).await;
+        let start = client.auth_keyboard_interactive();
+        drive(&mut io, &mut client, start, |_, seen| {
+            seen.iter()
+                .any(|a| matches!(a, Action::KeyboardInteractive(_)))
+        })
+        .await;
+        let sent = in_place(&mut client);
+        let seen = drive(&mut io, &mut client, sent, |c, seen| {
+            c.phase() == Phase::Connected
+                || seen.iter().any(|a| matches!(a, Action::AuthFailure { .. }))
+        })
+        .await;
+        if client.phase() != Phase::Connected {
+            let again = client.auth_keyboard_interactive();
+            drive(&mut io, &mut client, again, |c, _| {
+                c.phase() == Phase::Connected
+            })
+            .await;
+        }
+        seen
+    };
+    let seen = tokio::time::timeout(Duration::from_secs(10), client_side)
+        .await
+        .expect("the client is still waiting");
+    let (accepted, attempts) = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("accept is still waiting")
+        .unwrap();
+    (seen, accepted, attempts)
+}
+
+#[tokio::test]
+async fn garbled_answers_fail_the_attempt_and_the_next_attempt_is_judged() {
+    let (seen, accepted, attempts) = in_place_of_answers(|client| {
+        let short = rounds()[0].prompts().len() - 1;
+        let mut garbled = Writer::new();
+        garbled.u8(number::USERAUTH_INFO_RESPONSE).u32(short as u32);
+        for _ in 0..short {
+            garbled.string(b"x");
+        }
+        client.send_raw(&garbled.into_bytes())
+    })
+    .await;
+    assert!(
+        seen.iter().any(|a| matches!(
+            a,
+            Action::AuthFailure { methods, partial_success: false } if methods == &["keyboard-interactive"]
+        )),
+        "{seen:?}"
+    );
+    assert!(
+        matches!(accepted, Accepted::Authenticated { .. }),
+        "{accepted:?}"
+    );
+    assert_eq!(attempts, 2);
+}
+
+#[tokio::test]
+async fn a_new_request_in_place_of_the_answers_abandons_the_attempt_and_is_judged() {
+    let (seen, accepted, attempts) = in_place_of_answers(|client| {
+        let request = Message::UserauthRequest(UserauthRequest::new(
+            b"alice".to_vec(),
+            "ssh-connection",
+            "keyboard-interactive",
+            vec![0; 8],
+        ));
+        client.send_raw(&request.encode())
+    })
+    .await;
+    assert!(
+        !seen.iter().any(|a| matches!(a, Action::AuthFailure { .. })),
+        "{seen:?}"
+    );
+    assert!(
+        matches!(accepted, Accepted::Authenticated { .. }),
+        "{accepted:?}"
+    );
+    assert_eq!(attempts, 2);
+}
+
+#[derive(Debug)]
+struct Gate {
+    io: DuplexStream,
+    shut: Arc<AtomicBool>,
+    held: Arc<Mutex<Vec<usize>>>,
+}
+
+impl AsyncRead for Gate {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Gate {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.shut.load(Ordering::SeqCst) {
+            self.held.lock().unwrap().push(buf.len());
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn a_deadline_cutting_a_rounds_write_ends_accept_without_writing_again() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let shut = Arc::new(AtomicBool::new(false));
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let gate = Gate {
+        io: server_io,
+        shut: shut.clone(),
+        held: held.clone(),
+    };
+    let server = tokio::spawn(async move {
+        let config = kbd_config();
+        let mut server = Server::new(config);
+        let deadlines = Deadlines::new().phase(Phase::Auth, Duration::from_millis(500));
+        justssh_tokio::accept(gate, &mut server, &deadlines, move |request| {
+            let shut = shut.clone();
+            async move {
+                let AuthRequest::KeyboardInteractive(_, mut challenge) = request else {
+                    return Verdict::Reject;
+                };
+                shut.store(true, Ordering::SeqCst);
+                challenge.ask(rounds().remove(0)).await;
+                Verdict::Accept(())
+            }
+        })
+        .await
+    });
+    let client = tokio::spawn(async move {
+        let mut client = Client::new(ClientConfig::builder(b"alice").build());
+        justssh_tokio::connect(
+            client_io,
+            &mut client,
+            &Deadlines::new(),
+            &[AuthMethod::KeyboardInteractive],
+            &mut Answering::default(),
+        )
+        .await
+    });
+    let accepted = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("accept is still waiting")
+        .unwrap();
+    match accepted {
+        Ok(Accepted::Closed(closed)) => assert_eq!(
+            closed,
+            Closed::Local {
+                reason: DisconnectReason::BY_APPLICATION,
+                error: Error::DeadlineExceeded,
+                phase: Phase::Auth,
+            }
+        ),
+        other => panic!("{other:?}"),
+    }
+    let held = held.lock().unwrap().clone();
+    assert!(!held.is_empty(), "the round was never written");
+    assert!(held.iter().all(|&n| n == held[0]), "{held:?}");
+    client.abort();
 }

@@ -2,6 +2,7 @@
 //! exchange, cipher, MAC and host key algorithm in both directions. Without `go` each test is skipped, unless
 //! `JUSTSSH_REQUIRE_GO` is set.
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::OnceLock;
@@ -9,9 +10,11 @@ use std::time::Duration;
 
 use justssh::{
     Action, Algorithms, Client, ClientConfig, DisconnectReason, EcdsaCurve, HostKey, InfoRequest,
-    KexInitRecord, PrivateKey, Server, ServerConfig, Zeroizing,
+    KexInitRecord, PrivateKey, Prompt, Server, ServerConfig, Zeroizing,
 };
-use justssh_tokio::{Accepted, AuthMethod, ClientHandler, Connected, Deadlines, Session};
+use justssh_tokio::{
+    Accepted, AuthMethod, AuthRequest, ClientHandler, Connected, Deadlines, Session, Verdict,
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
@@ -85,6 +88,32 @@ async fn go_client(go: &PathBuf, kex: &str, cipher: &str, mac: &str) -> Server {
 /// A Go client with the flags `args` against a justssh server with `config`; the server once it
 /// authenticated the client.
 async fn go_client_with(go: &PathBuf, args: Vec<String>, config: ServerConfig) -> Server {
+    let (server, ()) = go_client_judged(go, args, config, |r| {
+        let ok =
+            matches!(&r, AuthRequest::Password(r) if r.user() == b"alice" && r.password() == b"pw");
+        async move {
+            if ok {
+                justssh_tokio::Verdict::Accept(())
+            } else {
+                justssh_tokio::Verdict::Reject
+            }
+        }
+    })
+    .await;
+    server
+}
+
+async fn go_client_judged<F, Fut, T>(
+    go: &PathBuf,
+    args: Vec<String>,
+    config: ServerConfig,
+    authenticate: F,
+) -> (Server, T)
+where
+    F: FnMut(AuthRequest) -> Fut,
+    Fut: Future<Output = Verdict<T>>,
+    T: std::fmt::Debug,
+{
     let label = args.join(" ");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -101,24 +130,14 @@ async fn go_client_with(go: &PathBuf, args: Vec<String>, config: ServerConfig) -
     let mut server = Server::new(config);
     let accepted = timeout(
         LIMIT,
-        justssh_tokio::accept(stream, &mut server, &Deadlines::new(), |r| {
-            let ok = r.user() == b"alice" && r.password() == b"pw";
-            async move {
-                if ok {
-                    justssh_tokio::Verdict::Accept(())
-                } else {
-                    justssh_tokio::Verdict::Reject
-                }
-            }
-        }),
+        justssh_tokio::accept(stream, &mut server, &Deadlines::new(), authenticate),
     )
     .await
     .unwrap()
     .unwrap();
-    assert!(
-        matches!(accepted, Accepted::Authenticated { .. }),
-        "{label}: {accepted:?}"
-    );
+    let Accepted::Authenticated { value, .. } = accepted else {
+        panic!("{label}: {accepted:?}");
+    };
     let out = timeout(LIMIT, child.wait_with_output())
         .await
         .unwrap()
@@ -128,7 +147,7 @@ async fn go_client_with(go: &PathBuf, args: Vec<String>, config: ServerConfig) -
         "Go client {label}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    server
+    (server, value)
 }
 
 /// The justssh client against a Go server with `kex`, `cipher` and `mac` (empty for its
@@ -207,6 +226,61 @@ fn lists(k: &KexInitRecord) -> [Vec<String>; 5] {
         m.mac_algorithms_client_to_server.clone(),
         m.mac_algorithms_server_to_client.clone(),
     ]
+}
+
+const ANSWER: &str = "answer:";
+
+#[tokio::test]
+async fn a_go_client_answers_keyboard_interactive_rounds() {
+    let Some(go) = harness() else { return };
+    let rounds = vec![
+        InfoRequest::new(
+            b"upstream".to_vec(),
+            b"two questions".to_vec(),
+            vec![
+                Prompt::new(b"Password: ".to_vec(), false),
+                Prompt::new(b"OTP: ".to_vec(), true),
+            ],
+        ),
+        InfoRequest::new(
+            Vec::new(),
+            Vec::new(),
+            vec![Prompt::new(b"PIN: ".to_vec(), false)],
+        ),
+    ];
+    let config = ServerConfig::builder(HostKey::ed25519_from_seed(Zeroizing::new([7; 32])))
+        .password(false)
+        .keyboard_interactive(true)
+        .build();
+    let asked = rounds.clone();
+    let (_, value) = go_client_judged(
+        &go,
+        vec!["-kbdint".to_owned(), ANSWER.to_owned()],
+        config,
+        |r| {
+            let rounds = asked.clone();
+            async move {
+                let AuthRequest::KeyboardInteractive(r, mut challenge) = r else {
+                    return Verdict::Reject;
+                };
+                let mut heard = Vec::new();
+                for round in rounds {
+                    let Some(response) = challenge.ask(round).await else {
+                        return Verdict::Reject;
+                    };
+                    heard.extend(response.into_answers().into_iter().map(|a| a.to_vec()));
+                }
+                Verdict::Accept((r.user().to_vec(), heard))
+            }
+        },
+    )
+    .await;
+    let answered: Vec<_> = rounds
+        .iter()
+        .flat_map(|r| r.prompts())
+        .map(|p| [ANSWER.as_bytes(), p.text()].concat())
+        .collect();
+    assert_eq!(value, (b"alice".to_vec(), answered));
 }
 
 #[tokio::test]
@@ -530,7 +604,7 @@ async fn go_client_session(go: &PathBuf, args: Vec<String>, config: ServerConfig
     let accepted = timeout(
         LIMIT,
         justssh_tokio::accept(stream, &mut server, &Deadlines::new(), |r| {
-            let ok = r.user() == b"alice" && r.password() == b"pw";
+            let ok = matches!(&r, AuthRequest::Password(r) if r.user() == b"alice" && r.password() == b"pw");
             async move {
                 if ok {
                     justssh_tokio::Verdict::Accept(())
@@ -744,7 +818,7 @@ async fn a_go_client_naming_requests_and_a_channel_type_in_bytes_that_are_not_ut
     let accepted = timeout(
         LIMIT,
         justssh_tokio::accept(stream, &mut server, &Deadlines::new(), |r| {
-            let ok = r.user() == b"alice" && r.password() == b"pw";
+            let ok = matches!(&r, AuthRequest::Password(r) if r.user() == b"alice" && r.password() == b"pw");
             async move {
                 if ok {
                     justssh_tokio::Verdict::Accept(())
@@ -897,7 +971,7 @@ async fn a_go_client_is_refused_with_the_message_the_server_gave_byte_for_byte()
     let accepted = timeout(
         LIMIT,
         justssh_tokio::accept(stream, &mut server, &Deadlines::new(), |r| {
-            let ok = r.user() == b"alice" && r.password() == b"pw";
+            let ok = matches!(&r, AuthRequest::Password(r) if r.user() == b"alice" && r.password() == b"pw");
             async move {
                 if ok {
                     justssh_tokio::Verdict::Accept(())
@@ -984,7 +1058,7 @@ async fn go_client_printing(go: &PathBuf, args: &[&str], config: ServerConfig) -
     let accepted = timeout(
         LIMIT,
         justssh_tokio::accept(stream, &mut server, &Deadlines::new(), |r| {
-            let ok = r.user() == b"alice" && r.password() == b"pw";
+            let ok = matches!(&r, AuthRequest::Password(r) if r.user() == b"alice" && r.password() == b"pw");
             async move {
                 if ok {
                     justssh_tokio::Verdict::Accept(())

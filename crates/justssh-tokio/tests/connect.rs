@@ -75,6 +75,9 @@ async fn run_with_tries(
         let mut server = Server::new(config);
         let mut shown = Vec::new();
         let _ = justssh_tokio::accept(server_io, &mut server, &Deadlines::new(), |request| {
+            let justssh_tokio::AuthRequest::Password(request) = request else {
+                panic!("{request:?}");
+            };
             shown.push(request.password().to_vec());
             let ok = request.user() == b"alice" && request.password() == b"pw";
             async move {

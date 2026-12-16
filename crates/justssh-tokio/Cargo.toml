@@ -10,7 +10,7 @@ exclude = ["tests/", "fuzz/"]
 
 [dependencies]
 justssh.workspace = true
-tokio = { workspace = true, features = ["net", "io-util", "time", "rt"] }
+tokio = { workspace = true, features = ["net", "io-util", "time", "rt", "sync"] }
 
 [dev-dependencies]
 justssh-keys.workspace = true

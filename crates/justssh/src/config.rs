@@ -87,6 +87,8 @@ pub struct ServerConfig {
     pub(crate) rng: BoxRng,
     pub(crate) version: String,
     pub(crate) max_auth_tries: u32,
+    pub(crate) password: bool,
+    pub(crate) keyboard_interactive: bool,
     pub(crate) channel_window: u32,
     pub(crate) channel_max_packet: u32,
     pub(crate) rekey_threshold: Option<u64>,
@@ -111,6 +113,8 @@ impl ServerConfig {
             rng: None,
             version: None,
             max_auth_tries: 6,
+            password: true,
+            keyboard_interactive: false,
             channel_window: DEFAULT_CHANNEL_WINDOW,
             channel_max_packet: DEFAULT_CHANNEL_MAX_PACKET,
             rekey_threshold: None,
@@ -126,6 +130,8 @@ pub struct ServerConfigBuilder {
     rng: Option<BoxRng>,
     version: Option<String>,
     max_auth_tries: u32,
+    password: bool,
+    keyboard_interactive: bool,
     channel_window: u32,
     channel_max_packet: u32,
     rekey_threshold: Option<u64>,
@@ -201,6 +207,23 @@ impl ServerConfigBuilder {
         self
     }
 
+    /// Whether the server offers `password` authentication, answered through
+    /// [`Action::PasswordRequest`](crate::Action::PasswordRequest). Defaults to true.
+    pub fn password(mut self, offer: bool) -> Self {
+        self.password = offer;
+        self
+    }
+
+    /// Whether the server offers `keyboard-interactive` authentication (RFC 4256), answered
+    /// through [`Action::KeyboardInteractiveRequest`](crate::Action::KeyboardInteractiveRequest).
+    /// Defaults to false. `SSH_MSG_USERAUTH_FAILURE` names the methods offered in x/crypto/ssh's
+    /// order: `password`, then `keyboard-interactive`; a request for a method not offered counts
+    /// as a failure.
+    pub fn keyboard_interactive(mut self, offer: bool) -> Self {
+        self.keyboard_interactive = offer;
+        self
+    }
+
     /// No limit on failed authentication attempts; the cap of 128 attempts of any outcome
     /// still applies.
     pub fn unlimited_auth_tries(mut self) -> Self {
@@ -232,7 +255,14 @@ impl ServerConfigBuilder {
         self
     }
 
+    /// # Panics
+    /// If neither `password` nor `keyboard-interactive` is offered, as x/crypto/ssh's
+    /// `NewServerConn` fails without an authentication method.
     pub fn build(self) -> ServerConfig {
+        assert!(
+            self.password || self.keyboard_interactive,
+            "a server must offer password or keyboard-interactive"
+        );
         ServerConfig {
             host_keys: self.host_keys,
             preference: self.preference,
@@ -240,6 +270,8 @@ impl ServerConfigBuilder {
             rng: self.rng.unwrap_or_else(system_rng),
             version: format!("SSH-2.0-{}", self.version.as_deref().unwrap_or("justssh")),
             max_auth_tries: self.max_auth_tries,
+            password: self.password,
+            keyboard_interactive: self.keyboard_interactive,
             channel_window: self.channel_window,
             channel_max_packet: self.channel_max_packet,
             rekey_threshold: self.rekey_threshold,

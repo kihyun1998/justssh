@@ -19,7 +19,8 @@ pub use connection::{
 };
 pub use endpoint::Endpoint;
 pub use event::{
-    Action, Closed, DisconnectReason, Error, Event, InfoRequest, PasswordRequest, Phase, Prompt,
+    Action, Closed, DisconnectReason, Error, Event, InfoRequest, InfoResponse,
+    KeyboardInteractiveRequest, PasswordRequest, Phase, Prompt,
 };
 pub use handshake::{AlgorithmCategory, Algorithms, Handshake, KexInitRecord};
 pub use justssh_wire::{DecodeError, Name};

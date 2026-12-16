@@ -1,11 +1,11 @@
-//! Server password authentication, driven by a client that sends raw requests
-//! (`test-support`).
-
 mod common;
 
 use common::*;
-use justssh::{Action, Client, Closed, DisconnectReason, Error, Event, Phase, Server};
-use justssh_wire::{Message, Ping, UserauthRequest};
+use justssh::{
+    Action, Client, Closed, DisconnectReason, Error, Event, InfoRequest, Phase, Prompt, Server,
+    Zeroizing,
+};
+use justssh_wire::{Message, Ping, UserauthRequest, Writer, number};
 
 const USER: &[u8] = b"\xffsrv1@10.0.0.5:22";
 
@@ -55,6 +55,7 @@ fn at_auth_with(
 struct Exchange {
     server: Vec<Action>,
     replies: Vec<Message>,
+    info_requests: Vec<Vec<u8>>,
 }
 
 fn deliver(server: &mut Server, client: &mut Client, payloads: &[Vec<u8>]) -> Exchange {
@@ -67,34 +68,35 @@ fn deliver(server: &mut Server, client: &mut Client, payloads: &[Vec<u8>]) -> Ex
         }
     }
     let actions = server.process(Event::Received(&bytes));
-    let replies = replies_to(client, &actions);
-    Exchange {
-        server: actions,
-        replies,
-    }
+    exchange(client, actions)
 }
 
 fn answer(server: &mut Server, client: &mut Client, event: Event<'_>) -> Exchange {
     let actions = server.process(event);
-    let replies = replies_to(client, &actions);
-    Exchange {
-        server: actions,
-        replies,
-    }
+    exchange(client, actions)
 }
 
-fn replies_to(client: &mut Client, actions: &[Action]) -> Vec<Message> {
+fn exchange(client: &mut Client, actions: Vec<Action>) -> Exchange {
     let mut replies = Vec::new();
-    for a in actions {
+    let mut info_requests = Vec::new();
+    for a in &actions {
         if let Action::Write(b) = a {
             for r in client.process(Event::Received(b)) {
                 if let Action::RawReceived(p) = r {
-                    replies.push(Message::decode(&p).unwrap());
+                    if p[0] == number::USERAUTH_INFO_REQUEST {
+                        info_requests.push(p);
+                    } else {
+                        replies.push(Message::decode(&p).unwrap());
+                    }
                 }
             }
         }
     }
-    replies
+    Exchange {
+        server: actions,
+        replies,
+        info_requests,
+    }
 }
 
 fn password_requests(actions: &[Action]) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -403,4 +405,688 @@ fn input_piling_up_while_a_verdict_is_pending_ends_the_connection() {
             ..
         })
     ));
+}
+
+fn keyboard_interactive() -> Vec<u8> {
+    let mut d = Writer::new();
+    d.string(b"").string(b"");
+    request("keyboard-interactive", d.into_bytes())
+}
+
+fn info_response(answers: &[&[u8]]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(number::USERAUTH_INFO_RESPONSE)
+        .u32(answers.len() as u32);
+    for a in answers {
+        w.string(a);
+    }
+    w.into_bytes()
+}
+
+fn kbd_only(b: justssh::ServerConfigBuilder) -> justssh::ServerConfigBuilder {
+    b.password(false).keyboard_interactive(true)
+}
+
+fn kbd_at_auth(max_auth_tries: u32) -> (Server, Client) {
+    at_auth_with(|b| {
+        b.keyboard_interactive(true)
+            .max_auth_tries(std::num::NonZeroU32::new(max_auth_tries).unwrap())
+    })
+}
+
+const OTP_NAME: &[u8] = b"upstream";
+const OTP_INSTRUCTION: &[u8] = b"\xffenter the code";
+const OTP_PROMPTS: [(&[u8], bool); 2] = [(b"Password: ", false), (b"OTP: ", true)];
+
+fn otp_round() -> InfoRequest {
+    InfoRequest::new(
+        OTP_NAME.to_vec(),
+        OTP_INSTRUCTION.to_vec(),
+        OTP_PROMPTS
+            .iter()
+            .map(|(text, echo)| Prompt::new(text.to_vec(), *echo))
+            .collect(),
+    )
+}
+
+fn kbd_requests(actions: &[Action]) -> Vec<Vec<u8>> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::KeyboardInteractiveRequest(r) => Some(r.user().to_vec()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn answers(actions: &[Action]) -> Vec<Vec<Vec<u8>>> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::InfoResponse(r) => Some(r.answers().iter().map(|a| a.to_vec()).collect()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_failure_names_the_methods_offered_in_x_crypto_ssh_order() {
+    for (password, kbd, want) in [
+        (true, false, vec!["password"]),
+        (true, true, vec!["password", "keyboard-interactive"]),
+        (false, true, vec!["keyboard-interactive"]),
+    ] {
+        let (mut server, mut client) =
+            at_auth_with(|b| b.password(password).keyboard_interactive(kbd));
+        let x = deliver(&mut server, &mut client, &[none()]);
+        assert_eq!(
+            x.replies
+                .iter()
+                .filter_map(failure_methods)
+                .collect::<Vec<_>>(),
+            vec![want.iter().map(|m| m.to_string()).collect::<Vec<_>>()],
+            "password {password}, keyboard-interactive {kbd}"
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "offer password or keyboard-interactive")]
+fn a_server_offering_no_method_is_refused_when_built() {
+    server_with(|b| b.password(false));
+}
+
+#[test]
+fn a_method_not_offered_counts_as_a_failure_without_reaching_the_consumer() {
+    let (mut server, mut client) = at_auth(2);
+    let x = deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    assert!(kbd_requests(&x.server).is_empty());
+    assert_eq!(x.replies.iter().filter_map(failure_methods).count(), 1);
+    let (mut server, mut client) = at_auth_with(kbd_only);
+    let x = deliver(&mut server, &mut client, &[password(b"pw")]);
+    assert!(password_requests(&x.server).is_empty());
+    assert_eq!(
+        x.replies
+            .iter()
+            .filter_map(failure_methods)
+            .collect::<Vec<_>>(),
+        vec![vec!["keyboard-interactive".to_string()]]
+    );
+}
+
+#[test]
+fn a_keyboard_interactive_request_reaches_the_consumer_with_the_user_as_sent() {
+    let (mut server, mut client) = kbd_at_auth(6);
+    let x = deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    assert_eq!(kbd_requests(&x.server), vec![USER.to_vec()]);
+    assert!(x.replies.is_empty() && x.info_requests.is_empty());
+}
+
+#[test]
+fn a_round_goes_out_as_an_info_request_with_an_empty_language_tag() {
+    let (mut server, mut client) = kbd_at_auth(6);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    let x = answer(
+        &mut server,
+        &mut client,
+        Event::AuthInfoRequest(&otp_round()),
+    );
+    assert_eq!(
+        x.info_requests,
+        vec![common::info_request(
+            OTP_NAME,
+            OTP_INSTRUCTION,
+            &OTP_PROMPTS
+        )]
+    );
+    assert!(x.replies.is_empty());
+}
+
+#[test]
+fn one_round_answered_and_accepted_authenticates() {
+    let (mut server, mut client) = kbd_at_auth(1);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    answer(
+        &mut server,
+        &mut client,
+        Event::AuthInfoRequest(&otp_round()),
+    );
+    let x = deliver(
+        &mut server,
+        &mut client,
+        &[info_response(&[b"pw", b"\x00123"])],
+    );
+    assert_eq!(
+        answers(&x.server),
+        vec![vec![b"pw".to_vec(), b"\x00123".to_vec()]]
+    );
+    assert!(
+        x.replies.is_empty(),
+        "the server answered before the consumer decided"
+    );
+    let x = answer(&mut server, &mut client, Event::AuthAccepted);
+    assert!(matches!(x.replies[..], [Message::UserauthSuccess(_)]));
+    assert_eq!(server.phase(), Phase::Connected);
+}
+
+#[test]
+fn several_rounds_go_out_one_by_one_and_each_answer_reaches_the_consumer() {
+    let (mut server, mut client) = kbd_at_auth(1);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    let rounds = [
+        InfoRequest::new(
+            Vec::new(),
+            Vec::new(),
+            vec![Prompt::new(b"Password: ".to_vec(), false)],
+        ),
+        InfoRequest::new(
+            b"2FA".to_vec(),
+            Vec::new(),
+            vec![Prompt::new(b"OTP: ".to_vec(), true)],
+        ),
+        InfoRequest::new(b"notice".to_vec(), b"welcome".to_vec(), Vec::new()),
+    ];
+    let replies: [&[&[u8]]; 3] = [&[b"pw"], &[b"123456"], &[]];
+    for (round, reply) in rounds.iter().zip(replies) {
+        let x = answer(&mut server, &mut client, Event::AuthInfoRequest(round));
+        assert_eq!(x.info_requests.len(), 1);
+        let x = deliver(&mut server, &mut client, &[info_response(reply)]);
+        assert_eq!(
+            answers(&x.server),
+            vec![reply.iter().map(|a| a.to_vec()).collect::<Vec<_>>()]
+        );
+        assert!(x.replies.is_empty() && x.info_requests.is_empty());
+    }
+    let x = answer(&mut server, &mut client, Event::AuthAccepted);
+    assert!(matches!(x.replies[..], [Message::UserauthSuccess(_)]));
+}
+
+#[test]
+fn the_core_client_answers_the_server_core_through_two_rounds() {
+    let mut server = server_with(kbd_only);
+    let mut client = client();
+    pump(&mut server, &mut client, usize::MAX);
+    let at_server = to_server(&mut server, client.auth_keyboard_interactive());
+    assert_eq!(kbd_requests(&at_server), vec![CLIENT_USER.to_vec()]);
+    for (round, reply) in [
+        (otp_round(), vec![&b"pw"[..], b"42"]),
+        (otp_round(), vec![b"a", b"b"]),
+    ] {
+        let at_client = to_client(&mut client, server.process(Event::AuthInfoRequest(&round)));
+        assert!(
+            matches!(&at_client[..], [Action::KeyboardInteractive(r)] if *r == round),
+            "{at_client:?}"
+        );
+        let reply: Vec<_> = reply.iter().map(|a| Zeroizing::new(a.to_vec())).collect();
+        let at_server = to_server(&mut server, client.answer_prompts(reply.clone()));
+        assert_eq!(
+            answers(&at_server),
+            vec![reply.iter().map(|a| a.to_vec()).collect::<Vec<_>>()]
+        );
+    }
+    to_client(&mut client, server.process(Event::AuthAccepted));
+    assert_eq!(server.phase(), Phase::Connected);
+    assert_eq!(client.phase(), Phase::Connected);
+}
+
+#[test]
+fn answers_are_redacted_in_debug() {
+    let (mut server, mut client) = kbd_at_auth(6);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    answer(
+        &mut server,
+        &mut client,
+        Event::AuthInfoRequest(&otp_round()),
+    );
+    let x = deliver(
+        &mut server,
+        &mut client,
+        &[info_response(&[b"hunter2", b"987654"])],
+    );
+    let shown = format!("{:?}", x.server);
+    assert!(shown.contains("InfoResponse"), "{shown}");
+    for secret in ["hunter2", "987654", "104, 117"] {
+        assert!(!shown.contains(secret), "{secret} shown: {shown}");
+    }
+}
+
+#[test]
+fn a_rejected_attempt_counts_once_however_many_rounds_it_had() {
+    let (mut server, mut client) = kbd_at_auth(2);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    for _ in 0..3 {
+        answer(
+            &mut server,
+            &mut client,
+            Event::AuthInfoRequest(&otp_round()),
+        );
+        deliver(&mut server, &mut client, &[info_response(&[b"x", b"y"])]);
+    }
+    let x = answer(&mut server, &mut client, Event::AuthRejected);
+    assert_eq!(
+        x.replies
+            .iter()
+            .filter_map(failure_methods)
+            .collect::<Vec<_>>(),
+        vec![vec![
+            "password".to_string(),
+            "keyboard-interactive".to_string()
+        ]]
+    );
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    let x = answer(&mut server, &mut client, Event::AuthRejected);
+    match &x.replies[..] {
+        [Message::Disconnect(d)] => {
+            assert_eq!(d.reason, 2);
+            assert_eq!(d.description, "too many authentication failures");
+        }
+        other => panic!("expected only a disconnect, got {other:?}"),
+    }
+    assert!(matches!(
+        closed(&x.server),
+        Some(Closed::Local {
+            error: Error::TooManyAuthFailures,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_refused_keyboard_interactive_attempt_closes_as_requested() {
+    let (mut server, mut client) = kbd_at_auth(6);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    answer(
+        &mut server,
+        &mut client,
+        Event::AuthInfoRequest(&otp_round()),
+    );
+    deliver(&mut server, &mut client, &[info_response(&[b"x", b"y"])]);
+    let reason = DisconnectReason::BY_APPLICATION;
+    let x = answer(
+        &mut server,
+        &mut client,
+        Event::AuthRefused {
+            reason,
+            description: REFUSAL,
+        },
+    );
+    assert!(matches!(&x.replies[..], [Message::Disconnect(d)] if d.description == REFUSAL));
+    assert_eq!(
+        closed(&x.server),
+        Some(&Closed::Requested {
+            reason,
+            phase: Phase::Auth,
+        })
+    );
+}
+
+#[test]
+fn nothing_is_processed_while_a_round_or_verdict_is_pending() {
+    let (mut server, mut client) = kbd_at_auth(6);
+    let x = deliver(&mut server, &mut client, &[keyboard_interactive(), none()]);
+    assert_eq!(kbd_requests(&x.server).len(), 1);
+    assert!(x.replies.is_empty(), "the none was answered too early");
+    let x = answer(&mut server, &mut client, Event::AuthRejected);
+    assert_eq!(x.replies.iter().filter_map(failure_methods).count(), 2);
+
+    let (mut server, mut client) = kbd_at_auth(6);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    answer(
+        &mut server,
+        &mut client,
+        Event::AuthInfoRequest(&otp_round()),
+    );
+    let x = deliver(
+        &mut server,
+        &mut client,
+        &[info_response(&[b"x", b"y"]), password(b"pw")],
+    );
+    assert_eq!(answers(&x.server).len(), 1);
+    assert!(password_requests(&x.server).is_empty(), "handled too early");
+    let x = answer(&mut server, &mut client, Event::AuthRejected);
+    assert_eq!(x.replies.iter().filter_map(failure_methods).count(), 1);
+    assert_eq!(password_requests(&x.server).len(), 1);
+}
+
+#[test]
+fn input_piling_up_while_answers_await_a_verdict_ends_the_connection() {
+    let (mut server, mut client) = kbd_at_auth(6);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    answer(
+        &mut server,
+        &mut client,
+        Event::AuthInfoRequest(&otp_round()),
+    );
+    deliver(&mut server, &mut client, &[info_response(&[b"x", b"y"])]);
+    let flood = vec![0u8; 512 * 1024];
+    let actions = server.process(Event::Received(&flood));
+    assert!(matches!(
+        closed(&actions),
+        Some(Closed::Local {
+            error: Error::InputOverflow,
+            ..
+        })
+    ));
+}
+
+fn failed_attempts(actions: &[Action]) -> usize {
+    actions
+        .iter()
+        .filter(|a| matches!(a, Action::KeyboardInteractiveEnded))
+        .count()
+}
+
+const OFFERED: [&str; 2] = ["password", "keyboard-interactive"];
+
+fn failures(x: &Exchange) -> Vec<Vec<String>> {
+    x.replies.iter().filter_map(failure_methods).collect()
+}
+
+#[test]
+fn malformed_answers_fail_the_attempt_as_rfc_4256_and_x_crypto_ssh_do() {
+    let mut extra = info_response(&[b"x", b"y"]);
+    extra.push(0);
+    let mut short = info_response(&[b"x", b"y"]);
+    short.pop();
+    for (label, response) in [
+        ("too few", info_response(&[b"x"])),
+        ("too many", info_response(&[b"x", b"y", b"z"])),
+        ("trailing byte", extra),
+        ("truncated", short),
+    ] {
+        let (mut server, mut client) = kbd_at_auth(6);
+        deliver(&mut server, &mut client, &[keyboard_interactive()]);
+        answer(
+            &mut server,
+            &mut client,
+            Event::AuthInfoRequest(&otp_round()),
+        );
+        let x = deliver(&mut server, &mut client, &[response]);
+        assert!(answers(&x.server).is_empty(), "{label}");
+        assert_eq!(failed_attempts(&x.server), 1, "{label}");
+        assert_eq!(
+            failures(&x),
+            vec![OFFERED.map(String::from).to_vec()],
+            "{label}"
+        );
+        assert_eq!(closed(&x.server), None, "{label}");
+        let x = deliver(&mut server, &mut client, &[keyboard_interactive()]);
+        assert_eq!(kbd_requests(&x.server).len(), 1, "{label}");
+    }
+}
+
+#[test]
+fn malformed_answers_at_a_limit_of_one_end_in_too_many_authentication_failures() {
+    let (mut server, mut client) = kbd_at_auth(1);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    answer(
+        &mut server,
+        &mut client,
+        Event::AuthInfoRequest(&otp_round()),
+    );
+    let x = deliver(&mut server, &mut client, &[info_response(&[b"x"])]);
+    assert_eq!(failed_attempts(&x.server), 1);
+    assert!(matches!(
+        closed(&x.server),
+        Some(Closed::Local {
+            error: Error::TooManyAuthFailures,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_malformed_keyboard_interactive_request_ends_the_connection() {
+    let (mut server, mut client) = kbd_at_auth(6);
+    let x = deliver(
+        &mut server,
+        &mut client,
+        &[request("keyboard-interactive", vec![0, 0])],
+    );
+    assert!(kbd_requests(&x.server).is_empty());
+    assert!(matches!(
+        closed(&x.server),
+        Some(Closed::Local {
+            reason: DisconnectReason::PROTOCOL_ERROR,
+            error: Error::Decode(_),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn answers_nobody_asked_for_end_the_connection() {
+    for before_a_round in [true, false] {
+        let (mut server, mut client) = kbd_at_auth(6);
+        if !before_a_round {
+            deliver(&mut server, &mut client, &[keyboard_interactive()]);
+            answer(
+                &mut server,
+                &mut client,
+                Event::AuthInfoRequest(&otp_round()),
+            );
+            deliver(&mut server, &mut client, &[info_response(&[b"x", b"y"])]);
+            answer(&mut server, &mut client, Event::AuthRejected);
+        }
+        let x = deliver(&mut server, &mut client, &[info_response(&[])]);
+        assert_eq!(
+            closed(&x.server),
+            Some(&Closed::Local {
+                reason: DisconnectReason::PROTOCOL_ERROR,
+                error: Error::UnexpectedMessage { number: 61 },
+                phase: Phase::Auth,
+            }),
+            "before a round: {before_a_round}"
+        );
+    }
+}
+
+#[test]
+fn a_new_request_while_answers_are_awaited_abandons_the_attempt_uncounted_as_rfc_4252_says() {
+    let (mut server, mut client) = kbd_at_auth(2);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    answer(
+        &mut server,
+        &mut client,
+        Event::AuthInfoRequest(&otp_round()),
+    );
+    let x = deliver(&mut server, &mut client, &[password(b"pw")]);
+    assert_eq!(failed_attempts(&x.server), 1);
+    assert!(failures(&x).is_empty());
+    assert_eq!(
+        password_requests(&x.server),
+        vec![(USER.to_vec(), b"pw".to_vec())]
+    );
+    assert_eq!(closed(&x.server), None);
+    let x = answer(&mut server, &mut client, Event::AuthRejected);
+    assert_eq!(failures(&x), vec![OFFERED.map(String::from).to_vec()]);
+    assert_eq!(closed(&x.server), None);
+}
+
+#[test]
+fn answers_after_a_new_request_abandoned_their_attempt_end_the_connection() {
+    let (mut server, mut client) = kbd_at_auth(6);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    answer(
+        &mut server,
+        &mut client,
+        Event::AuthInfoRequest(&otp_round()),
+    );
+    let x = deliver(&mut server, &mut client, &[none()]);
+    assert_eq!(failed_attempts(&x.server), 1);
+    assert_eq!(failures(&x), vec![OFFERED.map(String::from).to_vec()]);
+    let x = deliver(&mut server, &mut client, &[info_response(&[b"x", b"y"])]);
+    assert!(answers(&x.server).is_empty());
+    assert_eq!(
+        closed(&x.server),
+        Some(&Closed::Local {
+            reason: DisconnectReason::PROTOCOL_ERROR,
+            error: Error::UnexpectedMessage { number: 61 },
+            phase: Phase::Auth,
+        })
+    );
+}
+
+#[test]
+fn a_request_after_128_attempts_of_which_the_last_was_abandoned_ends_the_connection_unjudged() {
+    let (mut server, mut client) = kbd_at_auth(6);
+    for attempt in 1..=128 {
+        let x = deliver(&mut server, &mut client, &[keyboard_interactive()]);
+        assert_eq!(kbd_requests(&x.server).len(), 1, "attempt {attempt}");
+        assert_eq!(closed(&x.server), None, "attempt {attempt}");
+        answer(
+            &mut server,
+            &mut client,
+            Event::AuthInfoRequest(&otp_round()),
+        );
+    }
+    let x = deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    assert!(kbd_requests(&x.server).is_empty());
+    assert!(failures(&x).is_empty());
+    assert!(matches!(
+        x.replies.last(),
+        Some(Message::Disconnect(d)) if d.reason == 2 && d.description == "too many authentication attempts"
+    ));
+    assert_eq!(
+        closed(&x.server),
+        Some(&Closed::Local {
+            reason: DisconnectReason::PROTOCOL_ERROR,
+            error: Error::TooManyAuthAttempts,
+            phase: Phase::Auth,
+        })
+    );
+}
+
+#[test]
+fn a_round_with_no_keyboard_interactive_attempt_pending_is_an_unexpected_event() {
+    let round = otp_round();
+    for password_pending in [false, true] {
+        let (mut server, mut client) = kbd_at_auth(6);
+        if password_pending {
+            deliver(&mut server, &mut client, &[password(b"pw")]);
+        }
+        let x = answer(&mut server, &mut client, Event::AuthInfoRequest(&round));
+        assert!(
+            x.info_requests.is_empty(),
+            "password pending: {password_pending}"
+        );
+        assert!(
+            matches!(
+                closed(&x.server),
+                Some(Closed::Local {
+                    error: Error::UnexpectedEvent,
+                    ..
+                })
+            ),
+            "password pending: {password_pending}"
+        );
+    }
+}
+
+#[test]
+fn a_round_while_answers_are_awaited_is_an_unexpected_event() {
+    let round = otp_round();
+    let (mut server, mut client) = kbd_at_auth(6);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    answer(&mut server, &mut client, Event::AuthInfoRequest(&round));
+    let x = answer(&mut server, &mut client, Event::AuthInfoRequest(&round));
+    assert!(x.info_requests.is_empty());
+    assert!(matches!(
+        closed(&x.server),
+        Some(Closed::Local {
+            error: Error::UnexpectedEvent,
+            ..
+        })
+    ));
+}
+
+fn answers_owed() -> (Server, Client) {
+    let (mut server, mut client) = kbd_at_auth(6);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    answer(
+        &mut server,
+        &mut client,
+        Event::AuthInfoRequest(&otp_round()),
+    );
+    (server, client)
+}
+
+#[test]
+fn an_acceptance_while_answers_are_owed_authenticates_at_once() {
+    let (mut server, mut client) = answers_owed();
+    let x = answer(&mut server, &mut client, Event::AuthAccepted);
+    assert!(matches!(x.replies[..], [Message::UserauthSuccess(_)]));
+    assert_eq!(server.phase(), Phase::Connected);
+}
+
+#[test]
+fn an_acceptance_during_a_key_exchange_the_client_started_waits_for_it_to_end() {
+    let mut server = server_with(kbd_only);
+    let mut client = client();
+    pump(&mut server, &mut client, usize::MAX);
+    to_server(&mut server, client.auth_keyboard_interactive());
+    let owed = to_client(
+        &mut client,
+        server.process(Event::AuthInfoRequest(&otp_round())),
+    );
+    assert!(
+        matches!(&owed[..], [Action::KeyboardInteractive(_)]),
+        "{owed:?}"
+    );
+    let mut from_server = to_server(&mut server, client.rekey());
+    from_server.extend(server.process(Event::AuthAccepted));
+    let mut ended = Vec::new();
+    while from_server.iter().any(|a| matches!(a, Action::Write(_))) {
+        let actions = to_client(&mut client, from_server);
+        let from_client = accepting_host_keys(&mut client, actions);
+        ended.extend(from_client.iter().filter_map(|a| match a {
+            Action::Closed(c) => Some(c.clone()),
+            _ => None,
+        }));
+        from_server = to_server(&mut server, from_client);
+        ended.extend(closed(&from_server).cloned());
+    }
+    assert_eq!(ended, Vec::new());
+    assert_eq!(server.phase(), Phase::Connected);
+    assert_eq!(client.phase(), Phase::Connected);
+}
+
+#[test]
+fn a_rejection_while_answers_are_owed_fails_the_attempt_and_late_answers_end_the_connection() {
+    let (mut server, mut client) = answers_owed();
+    let x = answer(&mut server, &mut client, Event::AuthRejected);
+    assert_eq!(failures(&x), vec![OFFERED.map(String::from).to_vec()]);
+    assert_eq!(closed(&x.server), None);
+    let x = deliver(&mut server, &mut client, &[info_response(&[b"x", b"y"])]);
+    assert!(answers(&x.server).is_empty());
+    assert_eq!(
+        closed(&x.server),
+        Some(&Closed::Local {
+            reason: DisconnectReason::PROTOCOL_ERROR,
+            error: Error::UnexpectedMessage { number: 61 },
+            phase: Phase::Auth,
+        })
+    );
+}
+
+#[test]
+fn a_refusal_while_answers_are_owed_closes_as_requested() {
+    let (mut server, mut client) = answers_owed();
+    let reason = DisconnectReason::BY_APPLICATION;
+    let x = answer(
+        &mut server,
+        &mut client,
+        Event::AuthRefused {
+            reason,
+            description: REFUSAL,
+        },
+    );
+    assert!(matches!(&x.replies[..], [Message::Disconnect(d)] if d.description == REFUSAL));
+    assert_eq!(
+        closed(&x.server),
+        Some(&Closed::Requested {
+            reason,
+            phase: Phase::Auth,
+        })
+    );
 }

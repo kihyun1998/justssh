@@ -6,7 +6,7 @@
 mod common;
 
 use justssh::requests::{Env, Exec, ExitSignal, ExitStatus, PtyReq, Shell, Subsystem};
-use justssh::{Action, Client, Event, Phase, Server};
+use justssh::{Action, Client, DisconnectReason, Event, InfoRequest, Phase, Prompt, Server};
 use justssh_wire::Message;
 
 /// Decodes `data` as a transport message and as each typed request. Whatever decodes must
@@ -40,6 +40,7 @@ enum State {
     /// After it, waiting for the peer's half of the exchange.
     KexReply,
     Auth,
+    Round,
     Connected,
 }
 
@@ -53,6 +54,8 @@ fn takes(side: Side, state: State, n: u8) -> bool {
         (Side::Server, State::KexReply) => n == 30,
         (Side::Client, State::KexReply) => n == 31,
         (Side::Server, State::Auth) => matches!(n, 20 | 50),
+        (Side::Server, State::Round) => matches!(n, 20 | 50 | 61),
+        (Side::Client, State::Round) => false,
         (Side::Client, State::Auth) => matches!(n, 7 | 20 | 51..=53 | 60),
         (Side::Server, State::Connected) => matches!(n, 20 | 50 | 80..=82 | 90..=100 | 192 | 193),
         (Side::Client, State::Connected) => matches!(n, 20 | 80..=82 | 90..=100 | 192 | 193),
@@ -137,28 +140,80 @@ fn writes(actions: Vec<Action>) -> Vec<u8> {
         .collect()
 }
 
-/// The payloads `data` holds after its first byte: each one byte of length less one, then that
-/// many bytes, at most 64 of them.
-fn payloads(mut data: &[u8]) -> Vec<&[u8]> {
-    let mut out = Vec::new();
-    while let [len, rest @ ..] = data {
+struct Input<'a> {
+    rest: &'a [u8],
+    payloads: usize,
+}
+
+impl<'a> Input<'a> {
+    fn payload(&mut self) -> Option<&'a [u8]> {
+        let [len, rest @ ..] = self.rest else {
+            return None;
+        };
         let len = (usize::from(*len) + 1).min(rest.len());
-        if len == 0 || out.len() == 64 {
-            break;
+        if len == 0 || self.payloads == 256 {
+            return None;
         }
-        out.push(&rest[..len]);
-        data = &rest[len..];
+        self.payloads += 1;
+        self.rest = &rest[len..];
+        Some(&rest[..len])
     }
-    out
+
+    fn byte(&mut self) -> Option<u8> {
+        let (&b, rest) = self.rest.split_first()?;
+        self.rest = rest;
+        Some(b)
+    }
+}
+
+fn asked(actions: &[Action]) -> Option<bool> {
+    actions.iter().rev().find_map(|a| match a {
+        Action::PasswordRequest(_) => Some(false),
+        Action::KeyboardInteractiveRequest(_) | Action::InfoResponse(_) => Some(true),
+        _ => None,
+    })
+}
+
+fn consume(server: &mut Server, c: u8, round: bool) -> (Option<State>, Vec<Action>) {
+    match c % 4 {
+        0 if round => {
+            let prompts = (0..c / 4 % 4)
+                .map(|i| Prompt::new(vec![b'q', i], i % 2 == 0))
+                .collect();
+            let request = InfoRequest::new(b"n".to_vec(), b"i".to_vec(), prompts);
+            (
+                Some(State::Round),
+                server.process(Event::AuthInfoRequest(&request)),
+            )
+        }
+        1 => {
+            let actions = server.process(Event::AuthAccepted);
+            assert_eq!(server.phase(), Phase::Connected, "an accepted attempt");
+            (Some(State::Connected), actions)
+        }
+        3 => {
+            let actions = server.process(Event::AuthRefused {
+                reason: DisconnectReason::BY_APPLICATION,
+                description: "",
+            });
+            assert_eq!(server.phase(), Phase::Closed, "a refused attempt");
+            (None, actions)
+        }
+        _ => (Some(State::Auth), server.process(Event::AuthRejected)),
+    }
 }
 
 /// Puts one side of a connection where the first byte of `data` says, sends it the messages the
 /// rest of `data` holds, and checks that a message the side does not take there ends the
 /// connection, that an unknown one after authentication is answered with `UNIMPLEMENTED`, and
-/// that a server ignores a `USERAUTH_REQUEST` after authentication.
-pub fn transport(data: &[u8]) {
+/// that a server ignores a `USERAUTH_REQUEST` after authentication. A server in authentication
+/// offers password and keyboard-interactive, and what it asks the consumer is answered from
+/// the input. Returns what the receiving side asked or reported along the way, its writes left
+/// out.
+pub fn transport(data: &[u8]) -> Vec<Action> {
+    let mut seen = Vec::new();
     let Some((&scenario, rest)) = data.split_first() else {
-        return;
+        return seen;
     };
     let (side, state, mut receiver, mut sender) = match scenario % 6 {
         0 => {
@@ -184,8 +239,10 @@ pub fn transport(data: &[u8]) {
             )
         }
         2 => {
-            let (mut server, mut client) = (common::server(), common::client());
+            let mut server = common::server_with(|b| b.keyboard_interactive(true));
+            let mut client = common::client();
             common::pump(&mut server, &mut client, usize::MAX);
+            client.set_raw_receive(true);
             (
                 Side::Server,
                 State::Auth,
@@ -224,9 +281,10 @@ pub fn transport(data: &[u8]) {
         }
     };
     let mut state = state;
-    for payload in payloads(rest) {
+    let mut input = Input { rest, payloads: 0 };
+    while let Some(payload) = input.payload() {
         let n = payload[0];
-        let actions = receiver.process(&sender.packet(payload));
+        let mut actions = receiver.process(&sender.packet(payload));
         let closed = receiver.phase() == Phase::Closed;
         let unknown = state == State::Connected && !known(n);
         let ignored = (side, state, n) == (Side::Server, State::Connected, 50);
@@ -238,10 +296,33 @@ pub fn transport(data: &[u8]) {
             !(closed && (unknown || ignored)),
             "{side:?} in {state:?} ended the connection on message {n}: {data:x?}"
         );
-        if closed {
-            return;
+        state = match (state, n) {
+            (State::Round, 50 | 61) => State::Auth,
+            (s, _) => s,
+        };
+        let mut written = Vec::new();
+        loop {
+            let ask = asked(&actions);
+            for a in actions {
+                match a {
+                    Action::Write(b) => written.push(Action::Write(b)),
+                    a => seen.push(a),
+                }
+            }
+            let Some(round) = ask else {
+                break;
+            };
+            let (Endpoint::Server(server), Some(c)) = (&mut receiver, input.byte()) else {
+                return seen;
+            };
+            let next;
+            (next, actions) = consume(server, c, round);
+            state = next.unwrap_or(state);
         }
-        let answers = sender.answers(&actions);
+        if receiver.phase() == Phase::Closed {
+            return seen;
+        }
+        let answers = sender.answers(&written);
         if unknown && let Some(answers) = &answers {
             assert!(
                 answers.iter().any(|p| p.first() == Some(&3)),
@@ -256,9 +337,10 @@ pub fn transport(data: &[u8]) {
             );
         }
         state = match (state, n) {
-            (State::KexReply, 30 | 31) | (State::KexReply, 21) => return,
+            (State::KexReply, 30 | 31) | (State::KexReply, 21) => return seen,
             (_, 20) => State::KexReply,
             (s, _) => s,
         };
     }
+    seen
 }

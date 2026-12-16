@@ -53,6 +53,7 @@ pub(crate) fn verdict(role: Role, stage: Stage, n: u8, strict_initial: bool) -> 
         number::SERVICE_ACCEPT => accept_if(role == Role::Client && stage == Stage::Service),
         number::USERAUTH_REQUEST if role == Role::Server && stage == Stage::Connected => Ignore,
         number::USERAUTH_REQUEST => accept_if(role == Role::Server && stage == Stage::Auth),
+        number::USERAUTH_INFO_RESPONSE if role == Role::Server && stage == Stage::Auth => Accept,
         number::USERAUTH_FAILURE
         | number::USERAUTH_SUCCESS
         | number::USERAUTH_BANNER
@@ -88,7 +89,7 @@ mod tests {
             (_, Stage::NewKeys) => vec![21],
             (Role::Server, Stage::Service) => vec![5, 20],
             (Role::Client, Stage::Service) => vec![6, 7, 20],
-            (Role::Server, Stage::Auth) => vec![20, 50],
+            (Role::Server, Stage::Auth) => vec![20, 50, 61],
             (Role::Client, Stage::Auth) => vec![7, 20, 51, 52, 53, 60],
             (_, Stage::Connected) => [vec![20], channel_protocol].concat(),
         });

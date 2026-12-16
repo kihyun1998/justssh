@@ -6,16 +6,18 @@ pub use connect::{AuthMethod, ClientHandler, Connected, connect};
 
 use std::future::{Future, poll_fn};
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::task::Poll;
 use std::time::Duration;
 
 use justssh::{
-    Action, ChannelId, Closed, DisconnectReason, Endpoint, Event, GlobalReplyToken,
-    OpenFailureReason, PasswordRequest, Phase, ReplyToken, RequestToken, Server,
+    Action, ChannelId, Closed, DisconnectReason, Endpoint, Event, GlobalReplyToken, InfoRequest,
+    InfoResponse, KeyboardInteractiveRequest, OpenFailureReason, PasswordRequest, Phase,
+    ReplyToken, RequestToken, Server,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::time::{Instant, timeout_at};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 /// How long a connection may take to get past each phase, counted from the start of
 /// [`accept`] or [`connect`]. A deadline for a phase also bounds every phase before it.
@@ -74,7 +76,177 @@ pub enum Accepted<IO, T> {
     Closed(Closed),
 }
 
-/// The answer [`accept`]'s `authenticate` gives to one password attempt.
+/// One authentication attempt, which [`accept`] hands to its `authenticate`.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum AuthRequest {
+    Password(PasswordRequest),
+    /// A keyboard-interactive attempt (RFC 4256): `authenticate` may ask the client rounds of
+    /// questions through the [`Challenge`] before it gives its verdict, as x/crypto/ssh's
+    /// `KeyboardInteractiveCallback` does through its `KeyboardInteractiveChallenge`.
+    KeyboardInteractive(KeyboardInteractiveRequest, Challenge),
+}
+
+type Round = (InfoRequest, oneshot::Sender<InfoResponse>);
+
+/// Asks the client of one keyboard-interactive attempt rounds of questions, one at a time;
+/// [`accept`] sends each and reads the answers while `authenticate` waits.
+#[derive(Debug)]
+pub struct Challenge {
+    rounds: mpsc::Sender<Round>,
+}
+
+impl Challenge {
+    /// Sends `round` and returns the client's answers, one for each question in order. There
+    /// is no bound on the number of rounds. `None` once the attempt is over, when the
+    /// challenge was kept past the verdict. `authenticate` keeps being polled while the
+    /// answers are awaited, so a verdict it gives meanwhile ends the attempt at once. If the
+    /// client's answers do not match the round, the attempt counts as a failure and [`accept`]
+    /// drops `authenticate`; if the client sends a new request in their place, [`accept`] drops
+    /// it without counting the attempt and judges the new request; if the connection ends,
+    /// [`accept`] drops it too, as when a deadline passes, and returns how it ended.
+    pub async fn ask(&mut self, round: InfoRequest) -> Option<InfoResponse> {
+        let (answers, answered) = oneshot::channel();
+        self.rounds.send((round, answers)).await.ok()?;
+        answered.await.ok()
+    }
+}
+
+#[derive(Default)]
+struct Sorted {
+    pending: Option<Result<PasswordRequest, KeyboardInteractiveRequest>>,
+    answers: Option<InfoResponse>,
+    closed: Option<Closed>,
+}
+
+async fn deliver<IO>(
+    io: &mut IO,
+    server: &mut Server,
+    actions: Vec<Action>,
+    events: &mut Vec<Action>,
+    deadline: Option<Instant>,
+) -> io::Result<Sorted>
+where
+    IO: AsyncWrite + Unpin,
+{
+    let mut out = Vec::new();
+    let mut sorted = Sorted::default();
+    for action in actions {
+        match action {
+            Action::Write(bytes) => out.extend_from_slice(&bytes),
+            Action::PasswordRequest(request) => sorted.pending = Some(Ok(request)),
+            Action::KeyboardInteractiveRequest(request) => sorted.pending = Some(Err(request)),
+            Action::InfoResponse(response) => sorted.answers = Some(response),
+            Action::KeyboardInteractiveEnded => {}
+            Action::Closed(c) => sorted.closed = Some(c),
+            other => events.push(other),
+        }
+    }
+    if !out.is_empty() && !write(io, &out, deadline).await? {
+        sorted.closed = Some(cut_off(server, sorted.closed.take()));
+    }
+    Ok(sorted)
+}
+
+fn cut_off(server: &mut Server, closed: Option<Closed>) -> Closed {
+    closed
+        .or_else(|| {
+            server
+                .process(Event::DeadlineExceeded)
+                .into_iter()
+                .find_map(|a| match a {
+                    Action::Closed(c) => Some(c),
+                    _ => None,
+                })
+        })
+        .expect("a deadline ends the connection")
+}
+
+enum Judged<T> {
+    Verdict(Verdict<T>),
+    Failed(Vec<Action>),
+    Deadline,
+    Closed(Closed),
+}
+
+enum Next<T> {
+    Verdict(Verdict<T>),
+    Round(Round),
+    Read(io::Result<usize>),
+    Deadline,
+}
+
+async fn judge<IO, T>(
+    verdict: impl Future<Output = Verdict<T>>,
+    mut rounds: mpsc::Receiver<Round>,
+    io: &mut IO,
+    server: &mut Server,
+    buf: &mut [u8],
+    events: &mut Vec<Action>,
+    deadline: Option<Instant>,
+) -> io::Result<Judged<T>>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut verdict = pin!(verdict);
+    let mut expiry = pin!(async {
+        match deadline {
+            Some(at) => sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    });
+    let mut owed: Option<oneshot::Sender<InfoResponse>> = None;
+    loop {
+        let reading = owed.is_some();
+        let next = poll_fn(|cx| {
+            if let Poll::Ready(v) = verdict.as_mut().poll(cx) {
+                return Poll::Ready(Next::Verdict(v));
+            }
+            if reading {
+                let mut read = ReadBuf::new(buf);
+                if let Poll::Ready(r) = Pin::new(&mut *io).poll_read(cx, &mut read) {
+                    return Poll::Ready(Next::Read(r.map(|()| read.filled().len())));
+                }
+            } else if let Poll::Ready(Some(round)) = rounds.poll_recv(cx) {
+                return Poll::Ready(Next::Round(round));
+            }
+            match expiry.as_mut().poll(cx) {
+                Poll::Ready(()) => Poll::Ready(Next::Deadline),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await;
+        let actions = match next {
+            Next::Verdict(v) => return Ok(Judged::Verdict(v)),
+            Next::Deadline => return Ok(Judged::Deadline),
+            Next::Round((round, answers)) => {
+                owed = Some(answers);
+                server.process(Event::AuthInfoRequest(&round))
+            }
+            Next::Read(n) => match n? {
+                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+                n => server.process(Event::Received(&buf[..n])),
+            },
+        };
+        if actions
+            .iter()
+            .any(|a| matches!(a, Action::KeyboardInteractiveEnded))
+        {
+            return Ok(Judged::Failed(actions));
+        }
+        let sorted = deliver(io, server, actions, events, deadline).await?;
+        if let Some(closed) = sorted.closed {
+            return Ok(Judged::Closed(closed));
+        }
+        if let Some(answers) = sorted.answers
+            && let Some(owed) = owed.take()
+        {
+            let _ = owed.send(answers);
+        }
+    }
+}
+
+/// The answer [`accept`]'s `authenticate` gives to one authentication attempt.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict<T> {
@@ -93,9 +265,10 @@ pub enum Verdict<T> {
 }
 
 /// Runs `server` over `io` through the handshake and user authentication, and returns as soon
-/// as the client is authenticated. Each password attempt is passed to `authenticate`, whose
-/// [`Verdict`] answers it and which may take as long as it needs; the connection waits, and
-/// other connections are not held up.
+/// as the client is authenticated. Each attempt is passed to `authenticate`, whose [`Verdict`]
+/// answers it and which may take as long as it needs; the connection waits, and other
+/// connections are not held up. A keyboard-interactive attempt comes with a [`Challenge`] that
+/// asks the client rounds of questions before the verdict.
 ///
 /// An I/O error, or the peer closing the stream without `SSH_MSG_DISCONNECT`, is returned as
 /// `Err`; `server.phase()` then tells where the connection was.
@@ -107,7 +280,7 @@ pub async fn accept<IO, F, Fut, T>(
 ) -> io::Result<Accepted<IO, T>>
 where
     IO: AsyncRead + AsyncWrite + Unpin,
-    F: FnMut(PasswordRequest) -> Fut,
+    F: FnMut(AuthRequest) -> Fut,
     Fut: Future<Output = Verdict<T>>,
 {
     let start = Instant::now();
@@ -120,32 +293,8 @@ where
         if server.phase() != Phase::Closed {
             deadline = deadlines.until(start, server.phase());
         }
-        let mut out = Vec::new();
-        let mut pending = None;
-        let mut closed = None;
-        for action in actions {
-            match action {
-                Action::Write(bytes) => out.extend_from_slice(&bytes),
-                Action::PasswordRequest(request) => pending = Some(request),
-                Action::Closed(c) => closed = Some(c),
-                other => events.push(other),
-            }
-        }
-        if !out.is_empty() && !write(&mut io, &out, deadline).await? {
-            let closed = closed.or_else(|| {
-                server
-                    .process(Event::DeadlineExceeded)
-                    .into_iter()
-                    .find_map(|a| match a {
-                        Action::Closed(c) => Some(c),
-                        _ => None,
-                    })
-            });
-            return Ok(Accepted::Closed(
-                closed.expect("a deadline ends the connection"),
-            ));
-        }
-        if let Some(closed) = closed {
+        let sorted = deliver(&mut io, server, actions, &mut events, deadline).await?;
+        if let Some(closed) = sorted.closed {
             return Ok(Accepted::Closed(closed));
         }
         if server.phase() == Phase::Connected
@@ -154,25 +303,40 @@ where
             return Ok(Accepted::Authenticated { io, value, events });
         }
 
-        if let Some(request) = pending {
-            let verdict = match deadline {
-                Some(at) => timeout_at(at, authenticate(request)).await.ok(),
-                None => Some(authenticate(request).await),
+        if let Some(request) = sorted.pending {
+            let (challenge, rounds) = mpsc::channel(1);
+            let request = match request {
+                Ok(password) => AuthRequest::Password(password),
+                Err(request) => {
+                    AuthRequest::KeyboardInteractive(request, Challenge { rounds: challenge })
+                }
             };
-            actions = match verdict {
-                None => server.process(Event::DeadlineExceeded),
-                Some(Verdict::Accept(value)) => {
+            let judged = judge(
+                authenticate(request),
+                rounds,
+                &mut io,
+                &mut *server,
+                &mut buf,
+                &mut events,
+                deadline,
+            )
+            .await?;
+            actions = match judged {
+                Judged::Verdict(Verdict::Accept(value)) => {
                     accepted = Some(value);
                     server.process(Event::AuthAccepted)
                 }
-                Some(Verdict::Reject) => server.process(Event::AuthRejected),
-                Some(Verdict::Refuse {
+                Judged::Verdict(Verdict::Reject) => server.process(Event::AuthRejected),
+                Judged::Verdict(Verdict::Refuse {
                     reason,
                     description,
                 }) => server.process(Event::AuthRefused {
                     reason,
                     description: &description,
                 }),
+                Judged::Failed(actions) => actions,
+                Judged::Deadline => server.process(Event::DeadlineExceeded),
+                Judged::Closed(closed) => return Ok(Accepted::Closed(closed)),
             };
             continue;
         }

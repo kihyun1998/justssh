@@ -1,14 +1,14 @@
 # User authentication
 
-How the server side of RFC 4252 is counted and paced, and how the client side asks (`crates/justssh/src/transport/userauth.rs`, `transport/mod.rs`, `crates/justssh-tokio/src/connect.rs`), and what to watch when changing them.
+How the server side of RFC 4252 and RFC 4256 is counted and paced, and how the client side asks (`crates/justssh/src/transport/userauth.rs`, `transport/mod.rs`, `crates/justssh-tokio/src/connect.rs`), and what to watch when changing them.
 
 ## Counting follows x/crypto/ssh, line for line
 
-`ServerAuth::failed` is x/crypto/ssh v0.55 `server.go` 1005–1009: a failure counts unless it is the first `none` and nothing has failed yet. Reaching the limit disconnects with reason 2 "too many authentication failures" and no final `SSH_MSG_USERAUTH_FAILURE`; reaching 128 attempts sends the `FAILURE` first and then disconnects with "too many authentication attempts". The description strings are Go's, because clients print them.
+`ServerAuth::failed` is x/crypto/ssh v0.55 `server.go` 1005–1009: a failure counts unless it is the first `none` and nothing has failed yet. Reaching the limit disconnects with reason 2 "too many authentication failures" and no final `SSH_MSG_USERAUTH_FAILURE`; reaching 128 attempts sends the `FAILURE` first and then disconnects with "too many authentication attempts". The 128 is also checked when a request arrives, where Go checks it (691–700): a request that comes once 128 attempts were made, which only an abandoned keyboard-interactive attempt leaves room for, ends the connection the same way without being judged. The description strings are Go's, because clients print them.
 
 ## Nothing moves while a verdict is pending
 
-A client may send several requests without waiting (RFC 4252 §5). While an `Action::PasswordRequest` awaits `Event::AuthAccepted`, `AuthRejected` or `AuthRefused`, received bytes are buffered but not processed, so later requests are answered in order after the verdict. The buffer holds at most one largest packet with its length field and the longest MAC, hmac-sha2-512's 64 bytes; more ends the connection.
+A client may send several requests without waiting (RFC 4252 §5). While an `Action::PasswordRequest` awaits `Event::AuthAccepted`, `AuthRejected` or `AuthRefused`, or a keyboard-interactive attempt awaits the consumer's next round or verdict, received bytes are buffered but not processed, so later requests are answered in order after the verdict. The buffer holds at most one largest packet with its length field and the longest MAC, hmac-sha2-512's 64 bytes; more ends the connection.
 
 ## A refusal ends the connection outside the count
 
@@ -16,9 +16,21 @@ A client may send several requests without waiting (RFC 4252 §5). While an `Act
 
 This verdict is outside x/crypto/ssh: in v0.55 a `PasswordCallback` either returns no error, which authenticates, or an error, which counts as a failure, `BannerError` included, whose message goes out as a banner before the failure is counted (`server.go` 960–1009). No answer there ends the connection with a reason and description of the callback's choosing.
 
+## The server's keyboard-interactive rounds come from the consumer
+
+`ServerConfigBuilder::keyboard_interactive(true)` offers `keyboard-interactive` (RFC 4256) beside `password`, or instead of it with `password(false)`. `SSH_MSG_USERAUTH_FAILURE` names the methods offered in x/crypto/ssh's order (`server.go` 1035–1046: password, publickey, keyboard-interactive), and a request for a method not offered counts as a failure, as Go's "auth not configured" error does (749–752, 765–768). A configuration that offers neither panics at `build`, where Go's `NewServerConn` fails its handshake with an error (`serverHandshake`, 399–402).
+
+A request becomes `Action::KeyboardInteractiveRequest`. The consumer answers it with a round, `Event::AuthInfoRequest`, sent as `SSH_MSG_USERAUTH_INFO_REQUEST` with an empty language tag as Go's `Challenge` marshals it (1080–1085), or with a verdict. The answers arrive as `Action::InfoResponse`, and the consumer again sends a round or a verdict. This is Go's `KeyboardInteractiveCallback`, which calls its `Challenge` as often as it likes, written as a state machine. A gatekeeper passes an upstream's rounds on unchanged: the `InfoRequest` of its client's `Action::KeyboardInteractive` goes out as the round, and `InfoResponse::into_answers` goes to `Client::answer_prompts`. No bound is put on the rounds, as Go puts none.
+
+Input is held while the consumer owes a round or verdict. While the client owes the answers, input is read. An `INFO_RESPONSE` whose number of answers differs from the round's questions, or one with bytes after the last answer or cut short, fails the attempt: it counts once against `max_auth_tries`, `SSH_MSG_USERAUTH_FAILURE` goes out, and the consumer gets `Action::KeyboardInteractiveEnded` instead of answers and gives no verdict. RFC 4256 §3.4 requires the failure for a wrong number of answers ("the server MUST send a failure message"). Go's `Challenge` returns each case as an error (a wrong number 1098–1101, a short answer 1104–1107, trailing bytes 1112–1113), which a callback returning it turns into a counted failure and a `FAILURE` (772, 1006–1007, 1052); a Go callback could ignore the error and go on, which no consumer can do here. A new `USERAUTH_REQUEST` in place of the answers abandons the attempt instead, as ADR-0002's addendum of 2026-12-16 records: no failure is counted, no `FAILURE` goes out, the consumer gets `Action::KeyboardInteractiveEnded`, and the new request is judged; answers arriving after it end the connection. An `INFO_RESPONSE` when no round is out ends the connection, before any keyboard-interactive attempt too; after authentication 61 is still answered with `UNIMPLEMENTED` (`fuzzing.md`).
+
+The consumer may give its verdict while the client still owes the answers, and it ends the attempt at once, during a re-exchange the client started too (`transport-handshake.md`). Go has no such case, as its callback can only return once its `Challenge` has read the answers; what Go does once the callback returns is followed instead: its loop reads the next packet as a `USERAUTH_REQUEST` and fails on any other (704–711). So after a rejection given early, the answers arriving late end the connection, and a consumer that bounds how long a client may take over a round ends the attempt that way, or with a refusal, which ends the connection as it says. The request's language tag and submethods are read and must be all its method data holds, as a password request's fields must; Go does not read them (765–772).
+
+A rejected attempt counts once against `max_auth_tries`, however many rounds it had, as Go counts once per request (1005–1009). A refusal ends the connection as it does for a password.
+
 ## EXT_INFO is the packet after the server's first NEWKEYS
 
-`server-sig-algs` lists x/crypto/ssh's default public key algorithms, in its order, although this server offers only `password`; that is what Go sends. Advertising `ping@openssh.com` commits the server to answer `SSH2_MSG_PING`, which it does once authenticated.
+`server-sig-algs` lists x/crypto/ssh's default public key algorithms, in its order, although this server does not offer `publickey`; that is what Go sends. Advertising `ping@openssh.com` commits the server to answer `SSH2_MSG_PING`, which it does once authenticated.
 
 ## Deadlines are per phase, counted from the start
 
@@ -30,15 +42,21 @@ A `password` request whose first byte is `TRUE` asks to change the password (RFC
 
 ## The password is read in place
 
-`transport::userauth::request` reads a request from the decrypted payload without copying it, and the payload buffer is zeroized on drop; only the password handed to the consumer is copied, into a zeroizing buffer. Decoding a `USERAUTH_REQUEST` through `justssh_wire::Message` would leave a plain copy in `method_data`.
+`transport::userauth::request` reads a request from the decrypted payload without copying it, and the payload buffer is zeroized on drop; only the password handed to the consumer is copied, into a zeroizing buffer. The answers of an `INFO_RESPONSE` are each copied once the same way, and `InfoResponse`'s `Debug` prints only their number. Decoding a `USERAUTH_REQUEST` through `justssh_wire::Message` would leave a plain copy in `method_data`.
 
 ## The adapter stops at authentication
 
-`justssh_tokio::accept` returns as soon as the client is authenticated, handing back the stream and the value the callback's `Verdict::Accept` carried, the way x/crypto/ssh's `NewServerConn` returns after authentication. The connection protocol runs from there in a separate step, `Session`, which starts from the `events` `accept` returns: whatever the peer sent right behind its authentication request, such as a channel open, is handled with the last authentication step and must not be dropped. The callback answers each attempt with a `Verdict`: `Accept`, `Reject`, or `Refuse` with a reason and description, after which `accept` returns `Accepted::Closed(Closed::Requested { .. })` with that reason. The callback runs under the deadline and is dropped if it passes, so whatever it opens must be released on drop; a refusal that would have come after the deadline never reaches the client, which reads "deadline exceeded".
+`justssh_tokio::accept` returns as soon as the client is authenticated, handing back the stream and the value the callback's `Verdict::Accept` carried, the way x/crypto/ssh's `NewServerConn` returns after authentication. The connection protocol runs from there in a separate step, `Session`, which starts from the `events` `accept` returns: whatever the peer sent right behind its authentication request, such as a channel open, is handled with the last authentication step and must not be dropped. The callback is handed each attempt as `AuthRequest::Password` or `AuthRequest::KeyboardInteractive` and answers it with a `Verdict`: `Accept`, `Reject`, or `Refuse` with a reason and description, after which `accept` returns `Accepted::Closed(Closed::Requested { .. })` with that reason. The callback runs under the deadline and is dropped if it passes, so whatever it opens must be released on drop; a refusal that would have come after the deadline never reaches the client, which reads "deadline exceeded".
+
+## The adapter's challenge sends rounds through `accept`
+
+A keyboard-interactive attempt comes with a `Challenge`, whose `ask` sends a round and returns the answers. The challenge holds no borrow of the stream or the server: it hands the round over a channel to `accept`, which polls the callback and the channel together, sends the round, and reads until the answers come, still polling the callback, so a verdict it gives meanwhile, such as one a timeout of its own gives, ends the attempt at once. When the client's answers fail the attempt, or a new request abandons it, `accept` drops the callback and goes on with the client's next request. A challenge that borrowed them, with the callback bound as `AsyncFnMut(AuthRequest<'_, IO>)`, kept the broker's spawned connection from compiling ("implementation of `Send` is not general enough", rustc 1.99), and plain `|r| async move { .. }` callbacks no longer type-checked (measured on #111). The deadline covers the rounds too, their writes included. When the connection ends while answers are awaited, `accept` drops the callback, as a passing deadline does, and returns how the connection ended.
+
+Measured on #111: OpenSSH 10.0p2 hands each prompt to `SSH_ASKPASS` with `(user@host) ` in front of it, so the tests expect that in the answers. PuTTY plink 0.83 answered a one-question round through `-pw` and reads the answers to further prompts from its console, not from standard input, so several rounds were run only with OpenSSH and x/crypto/ssh.
 
 ## A verdict answers whatever request is pending
 
-`Event::AuthAccepted`, `AuthRejected` and `AuthRefused` carry no reference to the request they answer; they apply to the one pending. With none pending, each ends the connection as an unexpected event (reason 2), as any event the state does not take does. A consumer of the bare core that answers late or twice could accept a request it never checked. `justssh_tokio::accept` answers one request at a time, and with a limit of one failure the first rejection ends the connection, so neither path reaches it. The maintainer chose to leave it on #4.
+`Event::AuthAccepted`, `AuthRejected` and `AuthRefused` carry no reference to the request they answer; they apply to the one pending, a password request or a keyboard-interactive attempt. With none pending, each ends the connection as an unexpected event (reason 2), as any event the state does not take does. A consumer of the bare core that answers late or twice could accept a request it never checked. `justssh_tokio::accept` answers one request at a time, and with a limit of one failure the first rejection ends the connection, so neither path reaches it. The maintainer chose to leave it on #4.
 
 ## The client core makes one attempt at a time; the adapter picks the method
 
@@ -50,7 +68,7 @@ Running out of methods returns `Connected::NoMethodLeft` with the methods tried 
 
 ## A deadline ends connect and accept even when the peer reads nothing
 
-A deadline stays in force after the core has closed, so the `SSH_MSG_DISCONNECT` that a passed deadline produces is written under it too; a write that does not finish in time ends `connect` with the `Closed` it already has, or the one the deadline gives, without trying the write again. `justssh_tokio::accept` does the same (#29). `connect` is tested with pipes of 8 and 24 bytes the peer never reads, `accept` with one the peer never reads and one whose peer takes the server's first flight and then stops, so the `DISCONNECT` finds no room; before the fix `accept` was still waiting after ten seconds in both.
+A deadline stays in force after the core has closed, so the `SSH_MSG_DISCONNECT` that a passed deadline produces is written under it too; a write that does not finish in time ends `connect` with the `Closed` it already has, or the one the deadline gives, without trying the write again. `justssh_tokio::accept` does the same (#29), for the write of a keyboard-interactive round too. `connect` is tested with pipes of 8 and 24 bytes the peer never reads, `accept` with one the peer never reads and one whose peer takes the server's first flight and then stops, so the `DISCONNECT` finds no room; before the fix `accept` was still waiting after ten seconds in both.
 
 ## A key is queried before it signs
 

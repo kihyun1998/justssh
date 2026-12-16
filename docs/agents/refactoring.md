@@ -1,3 +1,5 @@
 The refactoring standard: one line per choice, its reason and the issue it came from. `check-it`'s refactoring reviewer reads it; `ask-it` adds a line only where the person keeps it.
 
 - A test value that two lines must agree on is bound once, or the coupling is removed (#112).
+- Fixtures copied across test files for different clients are not moved into a shared tests module: the copies differ per client, and sharing would tie the harnesses together (#111).
+- Duplication a change reveals but did not introduce is left to its own issue, not fixed in that change (#111).
