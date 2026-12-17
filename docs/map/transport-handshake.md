@@ -42,6 +42,8 @@ Each answer is larger than what it answers: measured on #6, 10k one-byte unknown
 
 Both roles offer x/crypto/ssh v0.55's default key exchanges, ciphers and MACs (ADR-0005), with `curve25519-sha256@libssh.org` right after `curve25519-sha256` where Go adds it (`common.go`). The MAC lists are offered even though the preferred ciphers are AEADs, as Go does; a MAC is negotiated only for AES-CTR. `crates/justssh-tokio/tests/go.rs` checks the lists against the KEXINIT a Go client and a Go server actually send.
 
+A server consumer can narrow the key exchange list with `ServerConfigBuilder::kex_algorithms`, which offers exactly the methods given, in the order given. Go's `SetDefaults` adds `curve25519-sha256@libssh.org` to a list that names `curve25519-sha256`; this adds nothing. MobaXterm 24.4's SFTP sidebar puts `diffie-hellman-group14-sha1` ahead of `ecdh-sha2-nistp256`, so against the default list it settles on SHA-1; with the method left out it settled on `ecdh-sha2-nistp256` (measured on #121).
+
 `K` goes into the exchange hash and key derivation as an mpint for the elliptic-curve and DH methods, and as a string for `mlkem768x25519-sha256`, whose `K` is SHA-256 of the ML-KEM and X25519 secrets (Go `mlkem.go`). A DH public value is hashed as the canonical mpint of the number received, as Go re-encodes it. A DH exponent is 2047 random bits, raised in constant time (crypto-bigint `FixedMontyForm::pow`).
 
 ## Errors made on both sides need Go or OpenSSH to show
@@ -52,7 +54,7 @@ The CI sshd is whatever the runner image installs: 9.6p1 on Ubuntu 24.04, 10.2p1
 
 ## What the algorithms cost
 
-Measured on #10, release build, one core, a full handshake to `Auth` with an ed25519 host key: curve25519 about 0.15 ms on the server, mlkem768x25519 0.18 ms, nistp256 0.23 ms, nistp384 0.7 ms, nistp521 0.8 ms, and diffie-hellman-group14 about 9 ms, against about 4.5 ms in Go. group14 is the constant-time `FixedMontyForm::pow` over a 2047-bit exponent; it is last in the list, so only a peer offering nothing else pays it.
+Measured on #10, release build, one core, a full handshake to `Auth` with an ed25519 host key: curve25519 about 0.15 ms on the server, mlkem768x25519 0.18 ms, nistp256 0.23 ms, nistp384 0.7 ms, nistp521 0.8 ms, and diffie-hellman-group14 about 9 ms, against about 4.5 ms in Go. group14 is the constant-time `FixedMontyForm::pow` over a 2047-bit exponent; a client pays it when group14 is the first of its methods that the server also offers, wherever the server lists it.
 
 Bulk data: AES-GCM sealed about 1.6 times as fast as chacha20-poly1305 (1306 against 803 MiB/s). `hmac-sha2-512` is the slow one, because SHA-512 from `sha2` 0.11 ran at 243 MiB/s against SHA-256's 1489 MiB/s. Each HMAC is keyed once per key exchange and cloned per packet: re-keying it per packet cost 446 ns against 176 ns for a 52-byte packet under SHA-256, and 1876 against 1130 ns under SHA-512.
 

@@ -3,23 +3,13 @@
 
 use justssh_wire::KexInit;
 
+use super::kex::KexAlgorithm;
 use crate::handshake::{AlgorithmCategory, Algorithms};
 
 pub(crate) const STRICT_CLIENT: &str = "kex-strict-c-v00@openssh.com";
 pub(crate) const STRICT_SERVER: &str = "kex-strict-s-v00@openssh.com";
 pub(crate) const EXT_INFO_CLIENT: &str = "ext-info-c";
 
-/// x/crypto/ssh v0.55's `defaultKexAlgos`, with the alias it adds after `curve25519-sha256`.
-pub(crate) const KEX: &[&str] = &[
-    "mlkem768x25519-sha256",
-    "curve25519-sha256",
-    "curve25519-sha256@libssh.org",
-    "ecdh-sha2-nistp256",
-    "ecdh-sha2-nistp384",
-    "ecdh-sha2-nistp521",
-    "diffie-hellman-group14-sha256",
-    "diffie-hellman-group14-sha1",
-];
 /// x/crypto/ssh v0.55's `defaultHostKeyAlgos`.
 pub(crate) const HOST_KEY: &[&str] = &[
     "rsa-sha2-256-cert-v01@openssh.com",
@@ -94,9 +84,10 @@ pub(crate) fn negotiate(
 ) -> Result<Algorithms, AlgorithmCategory> {
     use AlgorithmCategory as C;
 
+    let known_kex: Vec<&str> = KexAlgorithm::DEFAULT.iter().map(|a| a.name()).collect();
     let kex = first_common(
         &client.kex_algorithms,
-        &implemented(&server.kex_algorithms, KEX),
+        &implemented(&server.kex_algorithms, &known_kex),
         C::Kex,
     )?;
     let host_key = first_common(

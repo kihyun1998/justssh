@@ -5,7 +5,8 @@ mod common;
 
 use common::*;
 use justssh::{
-    Action, Client, ClientConfig, Closed, DisconnectReason, Error, Event, Phase, Server, Zeroizing,
+    Action, Client, ClientConfig, Closed, DisconnectReason, Error, Event, KexAlgorithm, Phase,
+    Server, Zeroizing,
 };
 use justssh_wire::{KexInit, Message};
 
@@ -52,6 +53,20 @@ fn first_kexinit(out: &[u8]) -> KexInit {
     }
 }
 
+fn server_kexinit(mut server: Server) -> KexInit {
+    let mut out = Out::default();
+    collect(server.process(Event::Connected), &mut out);
+    collect(server.process(Event::Received(CLIENT_VERSION)), &mut out);
+    first_kexinit(&out.bytes)
+}
+
+fn assert_default_ciphers_and_macs(k: &KexInit) {
+    assert_eq!(k.encryption_algorithms_client_to_server, GO_CIPHERS);
+    assert_eq!(k.encryption_algorithms_server_to_client, GO_CIPHERS);
+    assert_eq!(k.mac_algorithms_client_to_server, GO_MACS);
+    assert_eq!(k.mac_algorithms_server_to_client, GO_MACS);
+}
+
 fn without_markers(names: &[String]) -> Vec<&str> {
     names
         .iter()
@@ -68,19 +83,64 @@ fn both_sides_offer_gos_default_lists_in_gos_order() {
     collect(client.process(Event::Received(CLIENT_VERSION)), &mut out);
     let c = first_kexinit(&out.bytes);
 
-    let mut server = server();
-    let mut out = Out::default();
-    collect(server.process(Event::Connected), &mut out);
-    collect(server.process(Event::Received(CLIENT_VERSION)), &mut out);
-    let s = first_kexinit(&out.bytes);
+    let s = server_kexinit(server());
 
     for k in [&c, &s] {
         assert_eq!(without_markers(&k.kex_algorithms), GO_KEX);
-        assert_eq!(k.encryption_algorithms_client_to_server, GO_CIPHERS);
-        assert_eq!(k.encryption_algorithms_server_to_client, GO_CIPHERS);
-        assert_eq!(k.mac_algorithms_client_to_server, GO_MACS);
-        assert_eq!(k.mac_algorithms_server_to_client, GO_MACS);
+        assert_default_ciphers_and_macs(k);
     }
+}
+
+#[test]
+fn a_server_offers_exactly_the_key_exchange_methods_it_is_given_in_their_order() {
+    let k = server_kexinit(server_with(|b| {
+        b.kex_algorithms(&[
+            KexAlgorithm::EcdhSha2Nistp256,
+            KexAlgorithm::Curve25519Sha256,
+        ])
+    }));
+
+    assert_eq!(
+        k.kex_algorithms,
+        [
+            "ecdh-sha2-nistp256",
+            "curve25519-sha256",
+            "kex-strict-s-v00@openssh.com"
+        ]
+    );
+    assert_default_ciphers_and_macs(&k);
+}
+
+#[test]
+fn a_method_the_server_leaves_out_is_not_negotiated_though_the_client_prefers_it() {
+    let mut server = server_with(|b| {
+        b.kex_algorithms(&[
+            KexAlgorithm::Curve25519Sha256,
+            KexAlgorithm::EcdhSha2Nistp256,
+        ])
+    });
+    let mut client = Client::new(
+        ClientConfig::builder(CLIENT_USER)
+            .rng(TestRng(2))
+            .algorithms(
+                &["diffie-hellman-group14-sha1", "curve25519-sha256"],
+                GO_CIPHERS,
+                GO_MACS,
+            )
+            .build(),
+    );
+    let (s, c) = pump(&mut server, &mut client, usize::MAX);
+    assert!(s.closed.is_none() && c.closed.is_none(), "{s:?} {c:?}");
+    assert_eq!(client.phase(), Phase::Auth);
+    for handshake in [server.handshake(), client.handshake()] {
+        assert_eq!(handshake.negotiated().unwrap().kex(), "curve25519-sha256");
+    }
+}
+
+#[test]
+#[should_panic(expected = "a server must offer a key exchange method")]
+fn a_server_given_no_key_exchange_method_is_not_built() {
+    server_with(|b| b.kex_algorithms(&[]));
 }
 
 /// A server and client restricted to `kex`, `cipher` and `mac`, through password authentication;
