@@ -17,7 +17,7 @@ impl Server {
             config.preference.clone(),
             config.rekey_threshold,
         );
-        let (password, keyboard_interactive) = (config.password, config.keyboard_interactive);
+        let (auth_methods, none_requests) = (config.auth_methods, config.none_requests);
         let mut server = Server {
             transport: Transport::new(
                 Role::Server,
@@ -35,7 +35,7 @@ impl Server {
         server.transport.set_rekey_threshold(rekey_threshold);
         server
             .transport
-            .set_auth_methods(password, keyboard_interactive);
+            .set_auth_methods(auth_methods, none_requests);
         server
     }
 

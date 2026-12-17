@@ -20,12 +20,12 @@ pub use connection::{
 pub use endpoint::Endpoint;
 pub use event::{
     Action, Closed, DisconnectReason, Error, Event, InfoRequest, InfoResponse,
-    KeyboardInteractiveRequest, PasswordRequest, Phase, Prompt,
+    KeyboardInteractiveRequest, NoneRequest, PasswordRequest, Phase, Prompt,
 };
 pub use handshake::{AlgorithmCategory, Algorithms, Handshake, KexInitRecord};
 pub use justssh_wire::{DecodeError, Name};
 pub use key::{EcdsaCurve, KeyError, PrivateKey};
 pub use rand_core;
 pub use server::Server;
-pub use transport::KexAlgorithm;
+pub use transport::{AuthMethods, KexAlgorithm};
 pub use zeroize::Zeroizing;

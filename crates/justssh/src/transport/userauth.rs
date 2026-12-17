@@ -13,12 +13,63 @@ pub(crate) const MAX_ATTEMPTS: u32 = 128;
 /// The service user authentication grants access to.
 pub(crate) const CONNECTION: &str = "ssh-connection";
 
+pub(crate) const NONE: &str = "none";
 pub(crate) const PASSWORD: &str = "password";
 pub(crate) const KEYBOARD_INTERACTIVE: &str = "keyboard-interactive";
+
+/// A set of the authentication methods a [`Server`](crate::Server) can offer; empty when new.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct AuthMethods {
+    password: bool,
+    keyboard_interactive: bool,
+}
+
+impl AuthMethods {
+    /// The empty set.
+    pub const fn new() -> Self {
+        AuthMethods {
+            password: false,
+            keyboard_interactive: false,
+        }
+    }
+
+    /// Whether `password` is in the set.
+    pub const fn password(mut self, include: bool) -> Self {
+        self.password = include;
+        self
+    }
+
+    /// Whether `keyboard-interactive` is in the set.
+    pub const fn keyboard_interactive(mut self, include: bool) -> Self {
+        self.keyboard_interactive = include;
+        self
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self == AuthMethods::new()
+    }
+
+    fn and(self, other: AuthMethods) -> AuthMethods {
+        AuthMethods {
+            password: self.password && other.password,
+            keyboard_interactive: self.keyboard_interactive && other.keyboard_interactive,
+        }
+    }
+
+    fn names(self) -> impl Iterator<Item = &'static str> {
+        [
+            (self.password, PASSWORD),
+            (self.keyboard_interactive, KEYBOARD_INTERACTIVE),
+        ]
+        .into_iter()
+        .filter_map(|(included, name)| included.then_some(name))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Awaiting {
     Request,
+    NoneVerdict,
     PasswordVerdict,
     Round,
     Answers(usize),
@@ -30,7 +81,10 @@ pub(crate) struct ServerAuth {
     failures: u32,
     attempts: u32,
     none_count: u32,
-    pub(crate) methods: Vec<&'static str>,
+    first_user: Option<Vec<u8>>,
+    offered: AuthMethods,
+    allowed: AuthMethods,
+    none_requests: bool,
     pub(crate) awaiting: Awaiting,
 }
 
@@ -51,13 +105,37 @@ impl ServerAuth {
             failures: 0,
             attempts: 0,
             none_count: 0,
-            methods: Vec::new(),
+            first_user: None,
+            offered: AuthMethods::new(),
+            allowed: AuthMethods::new(),
+            none_requests: false,
             awaiting: Awaiting::Request,
         }
     }
 
+    pub(crate) fn offer(&mut self, methods: AuthMethods, none_requests: bool) {
+        self.offered = methods;
+        self.allowed = methods;
+        self.none_requests = none_requests;
+    }
+
+    pub(crate) fn allow(&mut self, methods: AuthMethods) {
+        self.allowed = methods.and(self.offered);
+    }
+
+    pub(crate) fn allowed_names(&self) -> Vec<String> {
+        self.allowed.names().map(str::to_owned).collect()
+    }
+
+    pub(crate) fn judged_by_consumer(&self, method: &str) -> bool {
+        self.allowed.names().any(|m| m == method) || (self.none_requests && method == NONE)
+    }
+
     pub(crate) fn pending(&self) -> bool {
-        matches!(self.awaiting, Awaiting::PasswordVerdict | Awaiting::Round)
+        matches!(
+            self.awaiting,
+            Awaiting::NoneVerdict | Awaiting::PasswordVerdict | Awaiting::Round
+        )
     }
 
     pub(crate) fn verdict_due(&self) -> bool {
@@ -66,6 +144,7 @@ impl ServerAuth {
 
     pub(crate) fn pending_method(&self) -> &'static str {
         match self.awaiting {
+            Awaiting::NoneVerdict => NONE,
             Awaiting::PasswordVerdict => PASSWORD,
             _ => KEYBOARD_INTERACTIVE,
         }
@@ -75,17 +154,21 @@ impl ServerAuth {
         self.attempts >= MAX_ATTEMPTS
     }
 
+    pub(crate) fn fix_user(&mut self, user: &[u8]) -> bool {
+        self.first_user.get_or_insert_with(|| user.to_vec()) == user
+    }
+
     /// Counts a request with `method` before it is judged.
     pub(crate) fn attempt(&mut self, method: &str) {
         self.attempts += 1;
-        if method == "none" {
+        if method == NONE {
             self.none_count += 1;
         }
     }
 
     /// Counts a failed attempt with `method`. The first `none`, sent before any failure, is free.
     pub(crate) fn failed(&mut self, method: &str) -> AfterFailure {
-        if self.failures > 0 || method != "none" || self.none_count != 1 {
+        if self.failures > 0 || method != NONE || self.none_count != 1 {
             self.failures += 1;
         }
         if self.max_tries > 0 && self.failures >= self.max_tries {
@@ -115,6 +198,10 @@ pub(crate) fn request(payload: &[u8]) -> Result<Request<'_>, DecodeError> {
         method: r.utf8()?,
         method_data: r.remaining(),
     })
+}
+
+pub(crate) fn none(method_data: &[u8]) -> Result<(), DecodeError> {
+    Reader::new(method_data).finish()
 }
 
 /// The password in a `password` request's method data: `boolean FALSE, string password`.
@@ -177,7 +264,7 @@ pub(crate) enum Method {
 impl Method {
     fn name(self) -> &'static str {
         match self {
-            Method::None => "none",
+            Method::None => NONE,
             Method::Password => PASSWORD,
             Method::KeyboardInteractive => KEYBOARD_INTERACTIVE,
             Method::PublicKey => PUBLICKEY,

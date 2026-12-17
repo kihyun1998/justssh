@@ -9,6 +9,7 @@ use crate::connection::{
     ChannelId, ChannelOpenRequest, ChannelRequest, GlobalRequest, OpenFailureReason, RequestToken,
 };
 use crate::handshake::{AlgorithmCategory, Handshake};
+use crate::transport::AuthMethods;
 
 /// Input to [`Server::process`](crate::Server::process) and
 /// [`Client::process`](crate::Client::process).
@@ -19,13 +20,25 @@ pub enum Event<'a> {
     Connected,
     /// Bytes from the peer, split anywhere.
     Received(&'a [u8]),
-    /// The consumer accepts the pending attempt: the [`Action::PasswordRequest`], or the
-    /// keyboard-interactive attempt of the last [`Action::KeyboardInteractiveRequest`], also
-    /// while the client still owes the answers to a round.
+    /// The consumer accepts the pending attempt: the [`Action::NoneRequest`], the
+    /// [`Action::PasswordRequest`], or the keyboard-interactive attempt of the last
+    /// [`Action::KeyboardInteractiveRequest`], also while the client still owes the answers to a
+    /// round.
     AuthAccepted,
     /// The consumer rejects the pending attempt; it counts as one failure, however many rounds
-    /// it had.
+    /// it had, except that the client's first `none` request is not counted when nothing has
+    /// failed before it. The `SSH_MSG_USERAUTH_FAILURE` names the methods of the last
+    /// [`AuthRejectedWith`](Event::AuthRejectedWith), or before one every method offered.
     AuthRejected,
+    /// The consumer rejects the pending attempt as [`AuthRejected`](Event::AuthRejected) does,
+    /// and from now on only these methods may continue: every `SSH_MSG_USERAUTH_FAILURE` names
+    /// them, and a request for another method counts as a failure without reaching the consumer,
+    /// also when the client sent it before reading the list. `none` requests are outside the
+    /// list: a server built with [`none_requests(true)`](crate::ServerConfigBuilder::none_requests)
+    /// hands them over whatever it holds. A method the server does not offer is ignored; an empty
+    /// set lets no method continue. The next list replaces this one and may bring back a method
+    /// it left out.
+    AuthRejectedWith(AuthMethods),
     /// The consumer refuses the pending attempt: the connection ends at once with
     /// `SSH_MSG_DISCONNECT` carrying `reason` and `description` as given, and the attempt is
     /// not counted as a failure.
@@ -53,13 +66,20 @@ pub enum Event<'a> {
 pub enum Action {
     /// Bytes to send to the peer.
     Write(Vec<u8>),
-    /// A client asks to authenticate with a password. Nothing further is processed until the
-    /// consumer answers with [`Event::AuthAccepted`], [`Event::AuthRejected`] or
+    /// A client sent a `none` request (RFC 4252 §5.2), and the server was built with
+    /// [`none_requests(true)`](crate::ServerConfigBuilder::none_requests). Nothing further is
+    /// processed until the consumer answers with [`Event::AuthAccepted`], which authenticates
+    /// the client, [`Event::AuthRejected`], [`Event::AuthRejectedWith`] or
     /// [`Event::AuthRefused`].
+    NoneRequest(NoneRequest),
+    /// A client asks to authenticate with a password. Nothing further is processed until the
+    /// consumer answers with [`Event::AuthAccepted`], [`Event::AuthRejected`],
+    /// [`Event::AuthRejectedWith`] or [`Event::AuthRefused`].
     PasswordRequest(PasswordRequest),
     /// A client asks to authenticate with keyboard-interactive (RFC 4256). Nothing further is
     /// processed until the consumer answers with a round, [`Event::AuthInfoRequest`], or a
-    /// verdict, [`Event::AuthAccepted`], [`Event::AuthRejected`] or [`Event::AuthRefused`].
+    /// verdict, [`Event::AuthAccepted`], [`Event::AuthRejected`], [`Event::AuthRejectedWith`] or
+    /// [`Event::AuthRefused`].
     KeyboardInteractiveRequest(KeyboardInteractiveRequest),
     /// The client's answers to the last round of keyboard-interactive questions. Nothing further
     /// is processed until the consumer answers with another round or a verdict, as for
@@ -70,7 +90,8 @@ pub enum Action {
     /// as one failure against `max_auth_tries` and is answered with `SSH_MSG_USERAUTH_FAILURE`
     /// unless that ends the connection (RFC 4256 §3.4), or the
     /// client sent a new request in their place, which abandons the attempt without counting it
-    /// or answering it (RFC 4252 §5); the new request follows.
+    /// or answering it (RFC 4252 §5); the new request follows. A request with another user name
+    /// ends the connection instead, without this.
     KeyboardInteractiveEnded,
     /// The server's host key blob, its signature over the exchange hash verified: the
     /// certificate when a certificate algorithm was negotiated, of which only the key has been
@@ -146,6 +167,20 @@ pub enum Action {
     /// handled (`test-support` raw mode).
     #[cfg(feature = "test-support")]
     RawReceived(Vec<u8>),
+}
+
+/// A `none` authentication request (RFC 4252 §5.2).
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct NoneRequest {
+    pub(crate) user: Vec<u8>,
+}
+
+impl NoneRequest {
+    /// The user name, as sent.
+    pub fn user(&self) -> &[u8] {
+        &self.user
+    }
 }
 
 /// A password authentication attempt (RFC 4252 §8).
@@ -379,6 +414,8 @@ pub enum Error {
     /// The peer asked for a service other than `ssh-userauth`, or authenticated for one other
     /// than `ssh-connection`.
     ServiceNotAvailable,
+    /// A client sent an authentication request whose user name differs from its first one's.
+    UserNameChanged,
     /// Failed authentication attempts reached the configured limit.
     TooManyAuthFailures,
     /// Authentication attempts of any outcome reached 128.
@@ -420,6 +457,7 @@ impl fmt::Display for Error {
             Error::HostKeySignature => f.write_str("host key signature did not verify"),
             Error::HostKeyRejected => f.write_str("host key not accepted"),
             Error::ServiceNotAvailable => f.write_str("service not available"),
+            Error::UserNameChanged => f.write_str("change of user name not allowed"),
             Error::TooManyAuthFailures => f.write_str("too many authentication failures"),
             Error::TooManyAuthAttempts => f.write_str("too many authentication attempts"),
             Error::DeadlineExceeded => f.write_str("deadline exceeded"),

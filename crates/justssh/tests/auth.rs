@@ -2,8 +2,8 @@ mod common;
 
 use common::*;
 use justssh::{
-    Action, Client, Closed, DisconnectReason, Error, Event, InfoRequest, Phase, Prompt, Server,
-    Zeroizing,
+    Action, AuthMethods, Client, Closed, DisconnectReason, Error, Event, InfoRequest, Phase,
+    Prompt, Server, Zeroizing,
 };
 use justssh_wire::{Message, Ping, UserauthRequest, Writer, number};
 
@@ -17,8 +17,12 @@ fn password_data(password: &[u8]) -> Vec<u8> {
 }
 
 fn request(method: &str, data: Vec<u8>) -> Vec<u8> {
+    request_as(USER, method, data)
+}
+
+fn request_as(user: &[u8], method: &str, data: Vec<u8>) -> Vec<u8> {
     Message::UserauthRequest(UserauthRequest::new(
-        USER.to_vec(),
+        user.to_vec(),
         "ssh-connection",
         method,
         data,
@@ -267,6 +271,7 @@ fn a_verdict_with_nothing_pending_is_an_unexpected_event() {
     for verdict in [
         Event::AuthAccepted,
         Event::AuthRejected,
+        Event::AuthRejectedWith(PASSWORD_ONLY),
         Event::AuthRefused {
             reason: DisconnectReason::BY_APPLICATION,
             description: "refused",
@@ -1089,4 +1094,410 @@ fn a_refusal_while_answers_are_owed_closes_as_requested() {
             phase: Phase::Auth,
         })
     );
+}
+
+const OTHER_USER: &[u8] = b"\xfesrv1@10.0.0.5:22";
+
+fn assert_ended_by_the_changed_user_name(x: &Exchange, after: &str) {
+    assert!(
+        password_requests(&x.server).is_empty() && kbd_requests(&x.server).is_empty(),
+        "{after}: the request reached the consumer"
+    );
+    match &x.replies[..] {
+        [Message::Disconnect(d)] => {
+            assert_eq!(d.reason, 2, "{after}");
+            assert_eq!(d.description, "change of user name not allowed", "{after}");
+        }
+        other => panic!("{after}: expected only a disconnect, got {other:?}"),
+    }
+    assert_eq!(
+        closed(&x.server),
+        Some(&Closed::Local {
+            reason: DisconnectReason::PROTOCOL_ERROR,
+            error: Error::UserNameChanged,
+            phase: Phase::Auth,
+        }),
+        "{after}"
+    );
+}
+
+#[test]
+fn a_request_with_another_user_name_ends_the_connection() {
+    let renamed = || request_as(OTHER_USER, "password", password_data(b"pw"));
+
+    let (mut server, mut client) = kbd_at_auth(6);
+    deliver(&mut server, &mut client, &[none()]);
+    let x = deliver(&mut server, &mut client, &[renamed()]);
+    assert_ended_by_the_changed_user_name(&x, "after a none");
+
+    let (mut server, mut client) = kbd_at_auth(6);
+    deliver(&mut server, &mut client, &[password(b"pw")]);
+    answer(&mut server, &mut client, Event::AuthRejected);
+    let x = deliver(&mut server, &mut client, &[renamed()]);
+    assert_ended_by_the_changed_user_name(&x, "after a rejected attempt");
+
+    let (mut server, mut client) = answers_owed();
+    let x = deliver(&mut server, &mut client, &[renamed()]);
+    assert_ended_by_the_changed_user_name(&x, "while answers are owed");
+    assert_eq!(failed_attempts(&x.server), 0);
+}
+
+#[test]
+fn a_changed_user_name_ends_the_connection_whatever_the_later_request_asks_for() {
+    for (label, later) in [
+        ("none", request_as(OTHER_USER, "none", Vec::new())),
+        (
+            "a method not offered",
+            request_as(OTHER_USER, "publickey", vec![0]),
+        ),
+        (
+            "a name cut short",
+            request_as(&USER[..4], "none", Vec::new()),
+        ),
+        ("an empty name", request_as(b"", "none", Vec::new())),
+    ] {
+        let (mut server, mut client) = kbd_at_auth(6);
+        deliver(&mut server, &mut client, &[request("publickey", vec![0])]);
+        let x = deliver(&mut server, &mut client, &[later]);
+        assert_ended_by_the_changed_user_name(&x, label);
+    }
+}
+
+#[test]
+fn a_request_with_another_user_name_after_success_is_ignored() {
+    let (mut server, mut client) = at_auth(6);
+    deliver(&mut server, &mut client, &[password(b"pw")]);
+    answer(&mut server, &mut client, Event::AuthAccepted);
+    let renamed = request_as(OTHER_USER, "password", password_data(b"pw"));
+    let x = deliver(&mut server, &mut client, &[renamed]);
+    assert!(x.server.is_empty(), "{:?}", x.server);
+    assert_eq!(server.phase(), Phase::Connected);
+}
+
+const PASSWORD_ONLY: AuthMethods = AuthMethods::new().password(true);
+const BOTH: AuthMethods = PASSWORD_ONLY.keyboard_interactive(true);
+
+fn named(x: &Exchange) -> Vec<String> {
+    match &failures(x)[..] {
+        [methods] => methods.clone(),
+        other => panic!("expected one failure, got {other:?}"),
+    }
+}
+
+fn assert_keyboard_interactive_is_left_out(server: &mut Server, client: &mut Client) {
+    let x = deliver(server, client, &[keyboard_interactive()]);
+    assert!(kbd_requests(&x.server).is_empty());
+    assert_eq!(named(&x), ["password"]);
+}
+
+fn assert_ended_by_too_many_failures(x: &Exchange, after: &str) {
+    assert_eq!(
+        closed(&x.server),
+        Some(&Closed::Local {
+            reason: DisconnectReason::PROTOCOL_ERROR,
+            error: Error::TooManyAuthFailures,
+            phase: Phase::Auth,
+        }),
+        "{after}"
+    );
+}
+
+#[test]
+fn a_method_left_out_of_a_rejections_list_is_not_named_and_no_longer_reaches_the_consumer() {
+    let (mut server, mut client) = kbd_at_auth(3);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    let x = answer(
+        &mut server,
+        &mut client,
+        Event::AuthRejectedWith(PASSWORD_ONLY),
+    );
+    assert_eq!(named(&x), ["password"]);
+    assert_keyboard_interactive_is_left_out(&mut server, &mut client);
+    let x = deliver(&mut server, &mut client, &[password(b"wrong")]);
+    assert_eq!(password_requests(&x.server).len(), 1);
+    let x = answer(&mut server, &mut client, Event::AuthRejected);
+    assert_ended_by_too_many_failures(&x, "the third failure");
+}
+
+#[test]
+fn requests_sent_before_reading_a_list_are_judged_by_it() {
+    let (mut server, mut client) = kbd_at_auth(6);
+    let x = deliver(
+        &mut server,
+        &mut client,
+        &[
+            keyboard_interactive(),
+            keyboard_interactive(),
+            keyboard_interactive(),
+        ],
+    );
+    assert_eq!(kbd_requests(&x.server).len(), 1);
+    let x = answer(
+        &mut server,
+        &mut client,
+        Event::AuthRejectedWith(PASSWORD_ONLY),
+    );
+    assert!(kbd_requests(&x.server).is_empty());
+    assert_eq!(failures(&x), vec![vec!["password".to_string()]; 3]);
+}
+
+#[test]
+fn a_list_stays_in_force_until_another_replaces_it() {
+    let (mut server, mut client) = kbd_at_auth(10);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    answer(
+        &mut server,
+        &mut client,
+        Event::AuthRejectedWith(PASSWORD_ONLY),
+    );
+    deliver(&mut server, &mut client, &[password(b"wrong")]);
+    let x = answer(&mut server, &mut client, Event::AuthRejected);
+    assert_eq!(named(&x), ["password"], "a plain rejection");
+    for (label, request) in [
+        ("none", none()),
+        ("a method not offered", request("publickey", vec![0])),
+    ] {
+        let x = deliver(&mut server, &mut client, &[request]);
+        assert_eq!(named(&x), ["password"], "{label}");
+    }
+    deliver(&mut server, &mut client, &[password(b"wrong")]);
+    let x = answer(&mut server, &mut client, Event::AuthRejectedWith(BOTH));
+    assert_eq!(named(&x), OFFERED);
+    let x = deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    assert_eq!(kbd_requests(&x.server).len(), 1);
+}
+
+#[test]
+fn a_listed_method_the_configuration_does_not_offer_is_neither_named_nor_accepted() {
+    let (mut server, mut client) = at_auth(6);
+    deliver(&mut server, &mut client, &[password(b"wrong")]);
+    let x = answer(&mut server, &mut client, Event::AuthRejectedWith(BOTH));
+    assert_eq!(named(&x), ["password"]);
+    assert_keyboard_interactive_is_left_out(&mut server, &mut client);
+}
+
+#[test]
+fn an_empty_list_is_sent_as_an_empty_name_list_and_no_method_continues() {
+    let (mut server, mut client) = kbd_at_auth(6);
+    deliver(&mut server, &mut client, &[password(b"wrong")]);
+    let actions = server.process(Event::AuthRejectedWith(AuthMethods::new()));
+    let sent: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Write(b) => Some(client.process(Event::Received(b))),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        matches!(&sent[..], [Action::RawReceived(p)] if p[..] == [51, 0, 0, 0, 0, 0]),
+        "{sent:?}"
+    );
+    let x = deliver(
+        &mut server,
+        &mut client,
+        &[password(b"pw"), keyboard_interactive()],
+    );
+    assert!(password_requests(&x.server).is_empty());
+    assert!(kbd_requests(&x.server).is_empty());
+    assert_eq!(failures(&x), vec![Vec::<String>::new(); 2]);
+}
+
+#[test]
+fn a_rejection_with_a_list_that_reaches_the_limit_ends_the_connection() {
+    let (mut server, mut client) = kbd_at_auth(1);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    let x = answer(
+        &mut server,
+        &mut client,
+        Event::AuthRejectedWith(PASSWORD_ONLY),
+    );
+    assert!(
+        matches!(&x.replies[..], [Message::Disconnect(d)]
+            if d.reason == 2 && d.description == "too many authentication failures"),
+        "{:?}",
+        x.replies
+    );
+    assert_ended_by_too_many_failures(&x, "the first failure");
+}
+
+#[test]
+fn a_rejection_with_a_list_while_answers_are_owed_fails_the_attempt() {
+    let (mut server, mut client) = answers_owed();
+    let x = answer(
+        &mut server,
+        &mut client,
+        Event::AuthRejectedWith(PASSWORD_ONLY),
+    );
+    assert_eq!(named(&x), ["password"]);
+    assert_eq!(closed(&x.server), None);
+}
+
+fn none_at_auth(max_auth_tries: u32) -> (Server, Client) {
+    at_auth_with(|b| {
+        b.none_requests(true)
+            .keyboard_interactive(true)
+            .max_auth_tries(std::num::NonZeroU32::new(max_auth_tries).unwrap())
+    })
+}
+
+fn none_requests(actions: &[Action]) -> Vec<Vec<u8>> {
+    actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::NoneRequest(r) => Some(r.user().to_vec()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_none_request_reaches_only_a_consumer_that_asked_for_it() {
+    let (mut server, mut client) = kbd_at_auth(6);
+    let x = deliver(&mut server, &mut client, &[none()]);
+    assert!(none_requests(&x.server).is_empty());
+    assert_eq!(named(&x), OFFERED);
+
+    let (mut server, mut client) = none_at_auth(6);
+    let x = deliver(&mut server, &mut client, &[none(), none()]);
+    assert_eq!(none_requests(&x.server), vec![USER.to_vec()]);
+    assert!(
+        x.replies.is_empty(),
+        "the server answered before the consumer decided"
+    );
+}
+
+#[test]
+fn the_first_none_rejected_is_not_counted_and_the_second_is() {
+    for verdict in [Event::AuthRejected, Event::AuthRejectedWith(BOTH)] {
+        let (mut server, mut client) = none_at_auth(1);
+        deliver(&mut server, &mut client, &[none()]);
+        let x = answer(&mut server, &mut client, verdict);
+        assert_eq!(named(&x), OFFERED, "{verdict:?}");
+        assert_eq!(closed(&x.server), None, "{verdict:?}");
+        let x = deliver(&mut server, &mut client, &[none()]);
+        assert_eq!(none_requests(&x.server).len(), 1, "{verdict:?}");
+        let x = answer(&mut server, &mut client, verdict);
+        assert_ended_by_too_many_failures(&x, &format!("{verdict:?}"));
+    }
+}
+
+#[test]
+fn a_none_rejected_with_a_list_leaves_only_the_listed_methods() {
+    let (mut server, mut client) = none_at_auth(6);
+    deliver(&mut server, &mut client, &[none()]);
+    let x = answer(
+        &mut server,
+        &mut client,
+        Event::AuthRejectedWith(PASSWORD_ONLY),
+    );
+    assert_eq!(named(&x), ["password"]);
+    assert_keyboard_interactive_is_left_out(&mut server, &mut client);
+    let x = deliver(&mut server, &mut client, &[password(b"pw")]);
+    assert_eq!(password_requests(&x.server).len(), 1);
+}
+
+#[test]
+fn a_none_still_reaches_the_consumer_after_an_empty_list() {
+    let (mut server, mut client) = none_at_auth(6);
+    deliver(&mut server, &mut client, &[none()]);
+    let x = answer(
+        &mut server,
+        &mut client,
+        Event::AuthRejectedWith(AuthMethods::new()),
+    );
+    assert_eq!(named(&x), Vec::<String>::new());
+    let x = deliver(&mut server, &mut client, &[none()]);
+    assert_eq!(none_requests(&x.server).len(), 1);
+}
+
+#[test]
+fn an_accepted_none_authenticates() {
+    let (mut server, mut client) = none_at_auth(6);
+    deliver(&mut server, &mut client, &[none()]);
+    let x = answer(&mut server, &mut client, Event::AuthAccepted);
+    assert!(matches!(x.replies[..], [Message::UserauthSuccess(_)]));
+    assert_eq!(server.phase(), Phase::Connected);
+}
+
+#[test]
+fn a_refused_none_closes_as_requested() {
+    let (mut server, mut client) = none_at_auth(6);
+    deliver(&mut server, &mut client, &[none()]);
+    let reason = DisconnectReason::BY_APPLICATION;
+    let x = answer(
+        &mut server,
+        &mut client,
+        Event::AuthRefused {
+            reason,
+            description: REFUSAL,
+        },
+    );
+    assert!(matches!(&x.replies[..], [Message::Disconnect(d)] if d.description == REFUSAL));
+    assert_eq!(
+        closed(&x.server),
+        Some(&Closed::Requested {
+            reason,
+            phase: Phase::Auth,
+        })
+    );
+}
+
+#[test]
+fn a_round_in_answer_to_a_none_is_an_unexpected_event() {
+    let (mut server, mut client) = none_at_auth(6);
+    deliver(&mut server, &mut client, &[none()]);
+    let x = answer(
+        &mut server,
+        &mut client,
+        Event::AuthInfoRequest(&otp_round()),
+    );
+    assert!(x.info_requests.is_empty());
+    assert!(matches!(
+        closed(&x.server),
+        Some(Closed::Local {
+            error: Error::UnexpectedEvent,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_none_handed_over_with_method_data_ends_the_connection_as_sshd_does() {
+    let (mut server, mut client) = none_at_auth(6);
+    let x = deliver(&mut server, &mut client, &[request("none", vec![0])]);
+    assert!(none_requests(&x.server).is_empty());
+    assert!(matches!(
+        closed(&x.server),
+        Some(Closed::Local {
+            reason: DisconnectReason::PROTOCOL_ERROR,
+            error: Error::Decode(_),
+            ..
+        })
+    ));
+
+    let (mut server, mut client) = kbd_at_auth(6);
+    let x = deliver(&mut server, &mut client, &[request("none", vec![0])]);
+    assert_eq!(named(&x), OFFERED);
+}
+
+#[test]
+fn a_none_in_place_of_the_answers_abandons_the_attempt_and_reaches_the_consumer() {
+    let (mut server, mut client) = none_at_auth(6);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    answer(
+        &mut server,
+        &mut client,
+        Event::AuthInfoRequest(&otp_round()),
+    );
+    let x = deliver(&mut server, &mut client, &[none()]);
+    assert_eq!(failed_attempts(&x.server), 1);
+    assert_eq!(none_requests(&x.server).len(), 1);
+    assert!(x.replies.is_empty());
+}
+
+#[test]
+#[should_panic(expected = "offer password or keyboard-interactive")]
+fn handing_none_requests_over_does_not_stand_in_for_a_method() {
+    server_with(|b| b.password(false).none_requests(true));
 }

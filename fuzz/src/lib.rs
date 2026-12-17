@@ -6,8 +6,10 @@
 mod common;
 
 use justssh::requests::{Env, Exec, ExitSignal, ExitStatus, PtyReq, Shell, Subsystem};
-use justssh::{Action, Client, DisconnectReason, Event, InfoRequest, Phase, Prompt, Server};
-use justssh_wire::Message;
+use justssh::{
+    Action, AuthMethods, Client, DisconnectReason, Event, InfoRequest, Phase, Prompt, Server,
+};
+use justssh_wire::{Message, Reader};
 
 /// Decodes `data` as a transport message and as each typed request. Whatever decodes must
 /// decode again, to the same value, from its own encoding.
@@ -168,13 +170,41 @@ impl<'a> Input<'a> {
 
 fn asked(actions: &[Action]) -> Option<bool> {
     actions.iter().rev().find_map(|a| match a {
-        Action::PasswordRequest(_) => Some(false),
+        Action::NoneRequest(_) | Action::PasswordRequest(_) => Some(false),
         Action::KeyboardInteractiveRequest(_) | Action::InfoResponse(_) => Some(true),
         _ => None,
     })
 }
 
-fn consume(server: &mut Server, c: u8, round: bool) -> (Option<State>, Vec<Action>) {
+struct Expected {
+    user: Option<Vec<u8>>,
+    password: bool,
+    keyboard_interactive: bool,
+}
+
+impl Expected {
+    fn fix_user(&mut self, user: &[u8]) -> bool {
+        self.user.get_or_insert_with(|| user.to_vec()) == user
+    }
+
+    fn check(&self, actions: &[Action]) {
+        for a in actions {
+            let listed = match a {
+                Action::PasswordRequest(_) => self.password,
+                Action::KeyboardInteractiveRequest(_) => self.keyboard_interactive,
+                _ => true,
+            };
+            assert!(listed, "a method left out of the list in force: {a:?}");
+        }
+    }
+}
+
+fn consume(
+    server: &mut Server,
+    c: u8,
+    round: bool,
+    expected: &mut Expected,
+) -> (Option<State>, Vec<Action>) {
     match c % 4 {
         0 if round => {
             let prompts = (0..c / 4 % 4)
@@ -199,6 +229,17 @@ fn consume(server: &mut Server, c: u8, round: bool) -> (Option<State>, Vec<Actio
             assert_eq!(server.phase(), Phase::Closed, "a refused attempt");
             (None, actions)
         }
+        2 if c / 4 % 2 == 1 => {
+            expected.password = c / 8 % 2 == 1;
+            expected.keyboard_interactive = c / 16 % 2 == 1;
+            let list = AuthMethods::new()
+                .password(expected.password)
+                .keyboard_interactive(expected.keyboard_interactive);
+            (
+                Some(State::Auth),
+                server.process(Event::AuthRejectedWith(list)),
+            )
+        }
         _ => (Some(State::Auth), server.process(Event::AuthRejected)),
     }
 }
@@ -207,9 +248,11 @@ fn consume(server: &mut Server, c: u8, round: bool) -> (Option<State>, Vec<Actio
 /// rest of `data` holds, and checks that a message the side does not take there ends the
 /// connection, that an unknown one after authentication is answered with `UNIMPLEMENTED`, and
 /// that a server ignores a `USERAUTH_REQUEST` after authentication. A server in authentication
-/// offers password and keyboard-interactive, and what it asks the consumer is answered from
-/// the input. Returns what the receiving side asked or reported along the way, its writes left
-/// out.
+/// offers password and keyboard-interactive, hands `none` requests over where the first byte
+/// says so, and what it asks the consumer is answered from the input; a request with another
+/// user name than the first must end the connection, and a method left out of the last list must
+/// not reach the consumer. Returns what the receiving side asked or reported along the way, its
+/// writes left out.
 pub fn transport(data: &[u8]) -> Vec<Action> {
     let mut seen = Vec::new();
     let Some((&scenario, rest)) = data.split_first() else {
@@ -239,7 +282,10 @@ pub fn transport(data: &[u8]) -> Vec<Action> {
             )
         }
         2 => {
-            let mut server = common::server_with(|b| b.keyboard_interactive(true));
+            let mut server = common::server_with(|b| {
+                b.keyboard_interactive(true)
+                    .none_requests(scenario / 6 % 2 == 1)
+            });
             let mut client = common::client();
             common::pump(&mut server, &mut client, usize::MAX);
             client.set_raw_receive(true);
@@ -281,6 +327,11 @@ pub fn transport(data: &[u8]) -> Vec<Action> {
         }
     };
     let mut state = state;
+    let mut expected = Expected {
+        user: None,
+        password: true,
+        keyboard_interactive: true,
+    };
     let mut input = Input { rest, payloads: 0 };
     while let Some(payload) = input.payload() {
         let n = payload[0];
@@ -296,12 +347,23 @@ pub fn transport(data: &[u8]) -> Vec<Action> {
             !(closed && (unknown || ignored)),
             "{side:?} in {state:?} ended the connection on message {n}: {data:x?}"
         );
+        if side == Side::Server
+            && matches!(state, State::Auth | State::Round)
+            && n == 50
+            && let Ok(user) = Reader::new(&payload[1..]).string()
+        {
+            assert!(
+                expected.fix_user(user) || closed,
+                "a request changed the user name: {data:x?}"
+            );
+        }
         state = match (state, n) {
             (State::Round, 50 | 61) => State::Auth,
             (s, _) => s,
         };
         let mut written = Vec::new();
         loop {
+            expected.check(&actions);
             let ask = asked(&actions);
             for a in actions {
                 match a {
@@ -316,7 +378,7 @@ pub fn transport(data: &[u8]) -> Vec<Action> {
                 return seen;
             };
             let next;
-            (next, actions) = consume(server, c, round);
+            (next, actions) = consume(server, c, round, &mut expected);
             state = next.unwrap_or(state);
         }
         if receiver.phase() == Phase::Closed {

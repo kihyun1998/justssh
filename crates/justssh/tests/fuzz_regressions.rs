@@ -120,3 +120,46 @@ fn kept_abandoned_rounds_reach_the_attempt_cap() {
         seen.last()
     );
 }
+
+#[test]
+fn a_kept_change_of_user_name_ends_the_connection() {
+    let seen = kept_transport("user-name-changed-between-requests-ends-the-connection");
+    assert!(
+        matches!(
+            seen.as_slice(),
+            [Action::Closed(Closed::Local {
+                error: Error::UserNameChanged,
+                ..
+            })]
+        ),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_kept_list_in_answer_to_a_none_leaves_only_the_listed_method() {
+    let seen = kept_transport("none-answered-with-a-method-list");
+    assert!(
+        matches!(
+            seen.as_slice(),
+            [Action::NoneRequest(_), Action::PasswordRequest(_)]
+        ),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_kept_list_keeps_a_method_from_the_consumer_until_another_list_brings_it_back() {
+    let seen = kept_transport("method-left-out-of-the-list-does-not-reach-the-consumer");
+    assert!(
+        matches!(
+            seen.as_slice(),
+            [
+                Action::KeyboardInteractiveRequest(_),
+                Action::PasswordRequest(_),
+                Action::KeyboardInteractiveRequest(_),
+            ]
+        ),
+        "{seen:?}"
+    );
+}

@@ -7,7 +7,7 @@ use rand_core::{CryptoRng, UnwrapErr};
 use zeroize::Zeroizing;
 
 use crate::key::{KeyError, PrivateKey};
-use crate::transport::KexAlgorithm;
+use crate::transport::{AuthMethods, KexAlgorithm};
 
 pub(crate) type BoxRng = Box<dyn CryptoRng + Send>;
 
@@ -88,8 +88,8 @@ pub struct ServerConfig {
     pub(crate) rng: BoxRng,
     pub(crate) version: String,
     pub(crate) max_auth_tries: u32,
-    pub(crate) password: bool,
-    pub(crate) keyboard_interactive: bool,
+    pub(crate) auth_methods: AuthMethods,
+    pub(crate) none_requests: bool,
     pub(crate) channel_window: u32,
     pub(crate) channel_max_packet: u32,
     pub(crate) rekey_threshold: Option<u64>,
@@ -114,8 +114,8 @@ impl ServerConfig {
             rng: None,
             version: None,
             max_auth_tries: 6,
-            password: true,
-            keyboard_interactive: false,
+            auth_methods: AuthMethods::new().password(true),
+            none_requests: false,
             channel_window: DEFAULT_CHANNEL_WINDOW,
             channel_max_packet: DEFAULT_CHANNEL_MAX_PACKET,
             rekey_threshold: None,
@@ -131,8 +131,8 @@ pub struct ServerConfigBuilder {
     rng: Option<BoxRng>,
     version: Option<String>,
     max_auth_tries: u32,
-    password: bool,
-    keyboard_interactive: bool,
+    auth_methods: AuthMethods,
+    none_requests: bool,
     channel_window: u32,
     channel_max_packet: u32,
     rekey_threshold: Option<u64>,
@@ -186,7 +186,8 @@ impl ServerConfigBuilder {
     }
 
     /// Failed authentication attempts after which the server disconnects. Defaults to 6,
-    /// x/crypto/ssh's `MaxAuthTries` default. The client's first `none` request does not count.
+    /// x/crypto/ssh's `MaxAuthTries` default. The client's first `none` request does not count
+    /// when nothing has failed before it.
     pub fn max_auth_tries(mut self, limit: NonZeroU32) -> Self {
         self.max_auth_tries = limit.get();
         self
@@ -226,17 +227,28 @@ impl ServerConfigBuilder {
     /// Whether the server offers `password` authentication, answered through
     /// [`Action::PasswordRequest`](crate::Action::PasswordRequest). Defaults to true.
     pub fn password(mut self, offer: bool) -> Self {
-        self.password = offer;
+        self.auth_methods = self.auth_methods.password(offer);
         self
     }
 
     /// Whether the server offers `keyboard-interactive` authentication (RFC 4256), answered
     /// through [`Action::KeyboardInteractiveRequest`](crate::Action::KeyboardInteractiveRequest).
     /// Defaults to false. `SSH_MSG_USERAUTH_FAILURE` names the methods offered in x/crypto/ssh's
-    /// order: `password`, then `keyboard-interactive`; a request for a method not offered counts
-    /// as a failure.
+    /// order: `password`, then `keyboard-interactive`, less any that
+    /// [`Event::AuthRejectedWith`](crate::Event::AuthRejectedWith) left out; a request for a
+    /// method not offered, or left out, counts as a failure.
     pub fn keyboard_interactive(mut self, offer: bool) -> Self {
-        self.keyboard_interactive = offer;
+        self.auth_methods = self.auth_methods.keyboard_interactive(offer);
+        self
+    }
+
+    /// Whether the consumer judges the client's `none` requests, through
+    /// [`Action::NoneRequest`](crate::Action::NoneRequest). Defaults to false: the server answers
+    /// each with a failure itself. `none` is never named in `SSH_MSG_USERAUTH_FAILURE` (RFC 4252
+    /// §5.2), and this does not stand in for offering a method. While it is on, a `none` request
+    /// with method data, which RFC 4252 gives it none of, ends the connection as malformed.
+    pub fn none_requests(mut self, hand_over: bool) -> Self {
+        self.none_requests = hand_over;
         self
     }
 
@@ -277,7 +289,7 @@ impl ServerConfigBuilder {
     /// [`kex_algorithms`](Self::kex_algorithms) was given an empty list.
     pub fn build(self) -> ServerConfig {
         assert!(
-            self.password || self.keyboard_interactive,
+            !self.auth_methods.is_empty(),
             "a server must offer password or keyboard-interactive"
         );
         assert!(
@@ -291,8 +303,8 @@ impl ServerConfigBuilder {
             rng: self.rng.unwrap_or_else(system_rng),
             version: format!("SSH-2.0-{}", self.version.as_deref().unwrap_or("justssh")),
             max_auth_tries: self.max_auth_tries,
-            password: self.password,
-            keyboard_interactive: self.keyboard_interactive,
+            auth_methods: self.auth_methods,
+            none_requests: self.none_requests,
             channel_window: self.channel_window,
             channel_max_packet: self.channel_max_packet,
             rekey_threshold: self.rekey_threshold,
