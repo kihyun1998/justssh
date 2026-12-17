@@ -3,3 +3,4 @@ The refactoring standard: one line per choice, its reason and the issue it came 
 - A test value that two lines must agree on is bound once, or the coupling is removed (#112).
 - Fixtures copied across test files for different clients are not moved into a shared tests module: the copies differ per client, and sharing would tie the harnesses together (#111).
 - Duplication a change reveals but did not introduce is left to its own issue, not fixed in that change (#111).
+- Steps a change copies within one test file are moved into a helper in that file: no other file is tied to it (#121).
