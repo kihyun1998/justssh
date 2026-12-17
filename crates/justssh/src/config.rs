@@ -7,6 +7,7 @@ use rand_core::{CryptoRng, UnwrapErr};
 use zeroize::Zeroizing;
 
 use crate::key::{KeyError, PrivateKey};
+use crate::transport::KexAlgorithm;
 
 pub(crate) type BoxRng = Box<dyn CryptoRng + Send>;
 
@@ -191,6 +192,21 @@ impl ServerConfigBuilder {
         self
     }
 
+    /// The key exchange methods the server offers: exactly `algorithms`, in that order. Nothing is
+    /// added, so [`Curve25519Sha256`](KexAlgorithm::Curve25519Sha256) does not bring
+    /// [`Curve25519Sha256LibSsh`](KexAlgorithm::Curve25519Sha256LibSsh) with it. Defaults to
+    /// x/crypto/ssh's default list, which ends in
+    /// [`DiffieHellmanGroup14Sha1`](KexAlgorithm::DiffieHellmanGroup14Sha1).
+    ///
+    /// The method used is the first in the client's list that the server also offers (RFC 4253
+    /// §7.1), so a method is kept out of use only by leaving it out, not by placing it last.
+    pub fn kex_algorithms(mut self, algorithms: &[KexAlgorithm]) -> Self {
+        self.preference
+            .get_or_insert_with(Default::default)
+            .set_kex(algorithms);
+        self
+    }
+
     /// Offers only `kex`, `ciphers` and `macs`, in that order. For tests only.
     #[cfg(feature = "test-support")]
     pub fn algorithms(mut self, kex: &[&str], ciphers: &[&str], macs: &[&str]) -> Self {
@@ -257,11 +273,16 @@ impl ServerConfigBuilder {
 
     /// # Panics
     /// If neither `password` nor `keyboard-interactive` is offered, as x/crypto/ssh's
-    /// `NewServerConn` fails without an authentication method.
+    /// `NewServerConn` fails without an authentication method, or if
+    /// [`kex_algorithms`](Self::kex_algorithms) was given an empty list.
     pub fn build(self) -> ServerConfig {
         assert!(
             self.password || self.keyboard_interactive,
             "a server must offer password or keyboard-interactive"
+        );
+        assert!(
+            self.preference.as_ref().is_none_or(|p| p.offers_kex()),
+            "a server must offer a key exchange method"
         );
         ServerConfig {
             host_keys: self.host_keys,

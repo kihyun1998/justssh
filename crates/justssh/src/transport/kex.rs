@@ -46,37 +46,64 @@ impl Hash {
     }
 }
 
-/// A key exchange method.
+/// A key exchange method, as
+/// [`ServerConfigBuilder::kex_algorithms`](crate::ServerConfigBuilder::kex_algorithms) takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Method {
-    MlKem768X25519,
-    Curve25519,
-    EcdhP256,
-    EcdhP384,
-    EcdhP521,
-    Dh14Sha256,
-    Dh14Sha1,
+#[non_exhaustive]
+pub enum KexAlgorithm {
+    /// `mlkem768x25519-sha256`
+    MlKem768X25519Sha256,
+    /// `curve25519-sha256`
+    Curve25519Sha256,
+    /// `curve25519-sha256@libssh.org`, the older name of the same method as `curve25519-sha256`
+    Curve25519Sha256LibSsh,
+    /// `ecdh-sha2-nistp256`
+    EcdhSha2Nistp256,
+    /// `ecdh-sha2-nistp384`
+    EcdhSha2Nistp384,
+    /// `ecdh-sha2-nistp521`
+    EcdhSha2Nistp521,
+    /// `diffie-hellman-group14-sha256`
+    DiffieHellmanGroup14Sha256,
+    /// `diffie-hellman-group14-sha1`
+    DiffieHellmanGroup14Sha1,
 }
 
-impl Method {
+impl KexAlgorithm {
+    /// x/crypto/ssh v0.55's `defaultKexAlgos`, with the alias it adds after `curve25519-sha256`.
+    pub(crate) const DEFAULT: &[Self] = &[
+        Self::MlKem768X25519Sha256,
+        Self::Curve25519Sha256,
+        Self::Curve25519Sha256LibSsh,
+        Self::EcdhSha2Nistp256,
+        Self::EcdhSha2Nistp384,
+        Self::EcdhSha2Nistp521,
+        Self::DiffieHellmanGroup14Sha256,
+        Self::DiffieHellmanGroup14Sha1,
+    ];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::MlKem768X25519Sha256 => "mlkem768x25519-sha256",
+            Self::Curve25519Sha256 => "curve25519-sha256",
+            Self::Curve25519Sha256LibSsh => "curve25519-sha256@libssh.org",
+            Self::EcdhSha2Nistp256 => "ecdh-sha2-nistp256",
+            Self::EcdhSha2Nistp384 => "ecdh-sha2-nistp384",
+            Self::EcdhSha2Nistp521 => "ecdh-sha2-nistp521",
+            Self::DiffieHellmanGroup14Sha256 => "diffie-hellman-group14-sha256",
+            Self::DiffieHellmanGroup14Sha1 => "diffie-hellman-group14-sha1",
+        }
+    }
+
     pub(crate) fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "mlkem768x25519-sha256" => Method::MlKem768X25519,
-            "curve25519-sha256" | "curve25519-sha256@libssh.org" => Method::Curve25519,
-            "ecdh-sha2-nistp256" => Method::EcdhP256,
-            "ecdh-sha2-nistp384" => Method::EcdhP384,
-            "ecdh-sha2-nistp521" => Method::EcdhP521,
-            "diffie-hellman-group14-sha256" => Method::Dh14Sha256,
-            "diffie-hellman-group14-sha1" => Method::Dh14Sha1,
-            _ => return None,
-        })
+        Self::DEFAULT.iter().copied().find(|a| a.name() == name)
     }
 
     pub(crate) fn hash(self) -> Hash {
         match self {
-            Method::Dh14Sha1 => Hash::Sha1,
-            Method::EcdhP384 => Hash::Sha384,
-            Method::EcdhP521 => Hash::Sha512,
+            KexAlgorithm::DiffieHellmanGroup14Sha1 => Hash::Sha1,
+            KexAlgorithm::EcdhSha2Nistp384 => Hash::Sha384,
+            KexAlgorithm::EcdhSha2Nistp521 => Hash::Sha512,
             _ => Hash::Sha256,
         }
     }
@@ -157,9 +184,9 @@ pub(crate) struct ClientStart {
 }
 
 /// Generates a client's secret and public value for `method`.
-pub(crate) fn client_start(method: Method, rng: &mut dyn CryptoRng) -> ClientStart {
+pub(crate) fn client_start(method: KexAlgorithm, rng: &mut dyn CryptoRng) -> ClientStart {
     match method {
-        Method::MlKem768X25519 => {
+        KexAlgorithm::MlKem768X25519Sha256 => {
             let (dk, ek) = MlKem768::generate_keypair_from_rng(&mut RngRef(&mut *rng));
             let x = EphemeralSecret::random_from_rng(&mut *rng);
             let mut public = ek.to_bytes().to_vec();
@@ -169,7 +196,7 @@ pub(crate) fn client_start(method: Method, rng: &mut dyn CryptoRng) -> ClientSta
                 public,
             }
         }
-        Method::Curve25519 => {
+        KexAlgorithm::Curve25519Sha256 | KexAlgorithm::Curve25519Sha256LibSsh => {
             let x = EphemeralSecret::random_from_rng(&mut *rng);
             let public = PublicKey::from(&x).as_bytes().to_vec();
             ClientStart {
@@ -177,7 +204,7 @@ pub(crate) fn client_start(method: Method, rng: &mut dyn CryptoRng) -> ClientSta
                 public,
             }
         }
-        Method::EcdhP256 => {
+        KexAlgorithm::EcdhSha2Nistp256 => {
             let s =
                 <p256::ecdh::EphemeralSecret as p256::elliptic_curve::Generate>::generate_from_rng(
                     &mut RngRef(&mut *rng),
@@ -188,7 +215,7 @@ pub(crate) fn client_start(method: Method, rng: &mut dyn CryptoRng) -> ClientSta
                 public,
             }
         }
-        Method::EcdhP384 => {
+        KexAlgorithm::EcdhSha2Nistp384 => {
             let s =
                 <p384::ecdh::EphemeralSecret as p384::elliptic_curve::Generate>::generate_from_rng(
                     &mut RngRef(&mut *rng),
@@ -199,7 +226,7 @@ pub(crate) fn client_start(method: Method, rng: &mut dyn CryptoRng) -> ClientSta
                 public,
             }
         }
-        Method::EcdhP521 => {
+        KexAlgorithm::EcdhSha2Nistp521 => {
             let s =
                 <p521::ecdh::EphemeralSecret as p521::elliptic_curve::Generate>::generate_from_rng(
                     &mut RngRef(&mut *rng),
@@ -210,7 +237,7 @@ pub(crate) fn client_start(method: Method, rng: &mut dyn CryptoRng) -> ClientSta
                 public,
             }
         }
-        Method::Dh14Sha256 | Method::Dh14Sha1 => {
+        KexAlgorithm::DiffieHellmanGroup14Sha256 | KexAlgorithm::DiffieHellmanGroup14Sha1 => {
             let (x, e) = dh_pair(rng);
             ClientStart {
                 secret: ClientSecret::Dh(Box::new(x)),
@@ -258,9 +285,11 @@ fn dh_shared(peer: &U2048, x: &U2048) -> Zeroizing<Vec<u8>> {
 
 /// The value a public value is hashed as: a DH public value as its canonical mpint body, any
 /// other as sent.
-pub(crate) fn hashed_public(method: Method, public: &[u8]) -> Vec<u8> {
+pub(crate) fn hashed_public(method: KexAlgorithm, public: &[u8]) -> Vec<u8> {
     match method {
-        Method::Dh14Sha256 | Method::Dh14Sha1 => mpint_body(magnitude(public)),
+        KexAlgorithm::DiffieHellmanGroup14Sha256 | KexAlgorithm::DiffieHellmanGroup14Sha1 => {
+            mpint_body(magnitude(public))
+        }
         _ => public.to_vec(),
     }
 }
@@ -328,12 +357,12 @@ pub(crate) fn client_finish(secret: ClientSecret, server: &[u8]) -> Option<Zeroi
 /// The server's public value and `K` for the client's public value, or `None` if the client's
 /// value is invalid.
 pub(crate) fn server_respond(
-    method: Method,
+    method: KexAlgorithm,
     client: &[u8],
     rng: &mut dyn CryptoRng,
 ) -> Option<(Vec<u8>, Zeroizing<Vec<u8>>)> {
     match method {
-        Method::MlKem768X25519 => {
+        KexAlgorithm::MlKem768X25519Sha256 => {
             if client.len() != MLKEM_EK + 32 {
                 return None;
             }
@@ -349,19 +378,21 @@ pub(crate) fn server_respond(
             reply.extend_from_slice(public.as_bytes());
             Some((reply, hybrid_k(&ss, &shared)?))
         }
-        Method::Curve25519 => {
+        KexAlgorithm::Curve25519Sha256 | KexAlgorithm::Curve25519Sha256LibSsh => {
             let peer: [u8; 32] = client.try_into().ok()?;
             let x = EphemeralSecret::random_from_rng(&mut *rng);
             let public = PublicKey::from(&x).as_bytes().to_vec();
             let shared = Zeroizing::new(*x.diffie_hellman(&PublicKey::from(peer)).as_bytes());
             Some((public, x25519_k(&shared)?))
         }
-        Method::EcdhP256 | Method::EcdhP384 | Method::EcdhP521 => {
+        KexAlgorithm::EcdhSha2Nistp256
+        | KexAlgorithm::EcdhSha2Nistp384
+        | KexAlgorithm::EcdhSha2Nistp521 => {
             let start = client_start(method, rng);
             let k = client_finish(start.secret, client)?;
             Some((start.public, k))
         }
-        Method::Dh14Sha256 | Method::Dh14Sha1 => {
+        KexAlgorithm::DiffieHellmanGroup14Sha256 | KexAlgorithm::DiffieHellmanGroup14Sha1 => {
             let e = dh_peer(client)?;
             let (y, f) = dh_pair(rng);
             Some((mpint_body(&f), dh_shared(&e, &y)))

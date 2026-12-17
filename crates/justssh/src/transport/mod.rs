@@ -24,6 +24,7 @@ use crate::handshake::{Handshake, KexInitRecord};
 use crate::key::PrivateKey;
 
 use allowed::{Stage, Verdict};
+pub use kex::KexAlgorithm;
 use packet::{Cipher, OpenError};
 pub(crate) use userauth::Method;
 use userauth::{AfterFailure, Awaiting, ClientAuth, KeyAttempt, ServerAuth};
@@ -60,8 +61,8 @@ struct PendingKex {
     h: Vec<u8>,
 }
 
-/// The algorithm lists a side offers, and whether it offers strict KEX; other than the defaults
-/// only under `test-support`.
+/// The algorithm lists a side offers, and whether it offers strict KEX. Outside `test-support` only
+/// a server's key exchange methods can differ from the defaults.
 #[derive(Clone)]
 pub(crate) struct Preference {
     kex: Vec<String>,
@@ -77,10 +78,14 @@ fn names(l: &[&str]) -> Vec<String> {
     l.iter().map(|s| (*s).to_owned()).collect()
 }
 
+fn kex_names(kex: &[KexAlgorithm]) -> Vec<String> {
+    kex.iter().map(|a| a.name().to_owned()).collect()
+}
+
 impl Default for Preference {
     fn default() -> Self {
         Preference {
-            kex: names(negotiate::KEX),
+            kex: kex_names(KexAlgorithm::DEFAULT),
             host_key: names(negotiate::HOST_KEY),
             cipher: names(negotiate::CIPHER),
             mac: names(negotiate::MAC),
@@ -91,6 +96,14 @@ impl Default for Preference {
 }
 
 impl Preference {
+    pub(crate) fn set_kex(&mut self, kex: &[KexAlgorithm]) {
+        self.kex = kex_names(kex);
+    }
+
+    pub(crate) fn offers_kex(&self) -> bool {
+        !self.kex.is_empty()
+    }
+
     /// Offers only `kex`, `ciphers` and `macs`, in that order.
     #[cfg(feature = "test-support")]
     pub(crate) fn set_lists(&mut self, kex: &[&str], ciphers: &[&str], macs: &[&str]) {
@@ -980,11 +993,11 @@ impl Transport {
     }
 
     /// The negotiated key exchange method.
-    fn kex_method(&self) -> kex::Method {
+    fn kex_method(&self) -> KexAlgorithm {
         self.handshake
             .negotiated
             .as_ref()
-            .and_then(|a| kex::Method::from_name(&a.kex))
+            .and_then(|a| KexAlgorithm::from_name(&a.kex))
             .expect("a key exchange this crate implements was negotiated")
     }
 

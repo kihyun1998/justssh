@@ -27,4 +27,5 @@ pub use justssh_wire::{DecodeError, Name};
 pub use key::{EcdsaCurve, KeyError, PrivateKey};
 pub use rand_core;
 pub use server::Server;
+pub use transport::KexAlgorithm;
 pub use zeroize::Zeroizing;
