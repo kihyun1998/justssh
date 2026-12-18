@@ -10,8 +10,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use justssh::{
-    Action, Client, ClientConfig, Closed, DisconnectReason, Error, Event, HostKey, InfoRequest,
-    Phase, Prompt, Server, ServerConfig, ServerConfigBuilder, Zeroizing,
+    Action, AuthMethods, Client, ClientConfig, Closed, DisconnectReason, Error, Event, HostKey,
+    InfoRequest, Phase, Prompt, Server, ServerConfig, ServerConfigBuilder, Zeroizing,
 };
 use justssh_tokio::{
     Accepted, AuthMethod, AuthRequest, ClientHandler, Connected, Deadlines, Verdict,
@@ -753,4 +753,72 @@ async fn a_deadline_cutting_a_rounds_write_ends_accept_without_writing_again() {
     assert!(!held.is_empty(), "the round was never written");
     assert!(held.iter().all(|&n| n == held[0]), "{held:?}");
     client.abort();
+}
+
+#[tokio::test]
+async fn a_none_answered_with_a_list_leads_the_client_to_a_method_in_it() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(async move {
+        let config = builder()
+            .keyboard_interactive(true)
+            .none_requests(true)
+            .build();
+        let mut server = Server::new(config);
+        let mut asked = Vec::new();
+        let accepted =
+            justssh_tokio::accept(server_io, &mut server, &Deadlines::new(), |request| {
+                let (method, user, verdict) = match &request {
+                    AuthRequest::None(r) => (
+                        "none",
+                        r.user().to_vec(),
+                        Verdict::RejectWith(AuthMethods::new().password(true)),
+                    ),
+                    AuthRequest::Password(r) => {
+                        ("password", r.user().to_vec(), Verdict::Accept(()))
+                    }
+                    AuthRequest::KeyboardInteractive(r, _) => {
+                        ("keyboard-interactive", r.user().to_vec(), Verdict::Reject)
+                    }
+                    other => panic!("{other:?}"),
+                };
+                asked.push((method, user));
+                async { verdict }
+            })
+            .await
+            .unwrap();
+        (accepted, asked)
+    });
+    let mut client = Client::new(ClientConfig::builder(b"alice").build());
+    let connected = tokio::time::timeout(
+        Duration::from_secs(10),
+        justssh_tokio::connect(
+            client_io,
+            &mut client,
+            &Deadlines::new(),
+            &[
+                AuthMethod::KeyboardInteractive,
+                AuthMethod::Password(Zeroizing::new(b"pw".to_vec())),
+            ],
+            &mut Handler,
+        ),
+    )
+    .await
+    .expect("connect is still waiting")
+    .unwrap();
+    assert!(
+        matches!(connected, Connected::Authenticated { .. }),
+        "{connected:?}"
+    );
+    let (accepted, asked) = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("accept is still waiting")
+        .unwrap();
+    assert!(
+        matches!(accepted, Accepted::Authenticated { .. }),
+        "{accepted:?}"
+    );
+    assert_eq!(
+        asked,
+        [("none", b"alice".to_vec()), ("password", b"alice".to_vec())]
+    );
 }

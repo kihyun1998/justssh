@@ -17,8 +17,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::config::{BoxRng, HostKey};
 use crate::connection::{ChannelId, ChannelInfo, Channels, Step};
 use crate::event::{
-    Action, Closed, DisconnectReason, Error, Event, KeyboardInteractiveRequest, PasswordRequest,
-    Phase,
+    Action, Closed, DisconnectReason, Error, Event, KeyboardInteractiveRequest, NoneRequest,
+    PasswordRequest, Phase,
 };
 use crate::handshake::{Handshake, KexInitRecord};
 use crate::key::PrivateKey;
@@ -26,6 +26,7 @@ use crate::key::PrivateKey;
 use allowed::{Stage, Verdict};
 pub use kex::KexAlgorithm;
 use packet::{Cipher, OpenError};
+pub use userauth::AuthMethods;
 pub(crate) use userauth::Method;
 use userauth::{AfterFailure, Awaiting, ClientAuth, KeyAttempt, ServerAuth};
 use version::{Line, VersionError};
@@ -287,15 +288,9 @@ impl Transport {
         self.send_ext_info = send;
     }
 
-    pub(crate) fn set_auth_methods(&mut self, password: bool, keyboard_interactive: bool) {
+    pub(crate) fn set_auth_methods(&mut self, methods: AuthMethods, none_requests: bool) {
         if let Some(auth) = self.auth.as_mut() {
-            auth.methods = [
-                (password, userauth::PASSWORD),
-                (keyboard_interactive, userauth::KEYBOARD_INTERACTIVE),
-            ]
-            .into_iter()
-            .filter_map(|(offer, m)| offer.then_some(m))
-            .collect();
+            auth.offer(methods, none_requests);
         }
     }
 
@@ -362,10 +357,12 @@ impl Transport {
                 self.phase = Phase::Connected;
                 self.drain();
             }
-            Event::AuthRejected if self.verdict_due() => {
-                let method = self.end_pending();
-                self.auth_failed(method);
-                self.drain();
+            Event::AuthRejected if self.verdict_due() => self.reject(),
+            Event::AuthRejectedWith(methods) if self.verdict_due() => {
+                if let Some(auth) = self.auth.as_mut() {
+                    auth.allow(methods);
+                }
+                self.reject();
             }
             Event::AuthRefused {
                 reason,
@@ -537,6 +534,12 @@ impl Transport {
         let payload = userauth::info_response(answers);
         self.send_payload(&payload);
         std::mem::take(&mut self.actions)
+    }
+
+    fn reject(&mut self) {
+        let method = self.end_pending();
+        self.auth_failed(method);
+        self.drain();
     }
 
     fn end_pending(&mut self) -> &'static str {
@@ -1195,6 +1198,13 @@ impl Transport {
         };
         if self
             .auth
+            .as_mut()
+            .is_some_and(|a| !a.fix_user(request.user))
+        {
+            return self.fail(DisconnectReason::PROTOCOL_ERROR, Error::UserNameChanged);
+        }
+        if self
+            .auth
             .as_ref()
             .is_some_and(|a| matches!(a.awaiting, Awaiting::Answers(_)))
         {
@@ -1215,11 +1225,16 @@ impl Transport {
                 Error::ServiceNotAvailable,
             );
         }
-        if !auth.methods.contains(&request.method) {
+        if !auth.judged_by_consumer(request.method) {
             return self.auth_failed(request.method);
         }
         let user = request.user.to_vec();
-        let action = if request.method == userauth::PASSWORD {
+        let action = if request.method == userauth::NONE {
+            userauth::none(request.method_data).map(|()| {
+                auth.awaiting = Awaiting::NoneVerdict;
+                Action::NoneRequest(NoneRequest { user })
+            })
+        } else if request.method == userauth::PASSWORD {
             userauth::password(request.method_data).map(|password| {
                 auth.awaiting = Awaiting::PasswordVerdict;
                 Action::PasswordRequest(PasswordRequest { user, password })
@@ -1270,7 +1285,7 @@ impl Transport {
         if let AfterFailure::TooManyFailures = after {
             return self.fail(DisconnectReason::PROTOCOL_ERROR, Error::TooManyAuthFailures);
         }
-        let methods = auth.methods.iter().map(|m| (*m).to_owned()).collect();
+        let methods = auth.allowed_names();
         self.send(&Message::UserauthFailure(UserauthFailure::new(
             methods, false,
         )));

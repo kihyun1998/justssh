@@ -11,9 +11,9 @@ use std::task::Poll;
 use std::time::Duration;
 
 use justssh::{
-    Action, ChannelId, Closed, DisconnectReason, Endpoint, Event, GlobalReplyToken, InfoRequest,
-    InfoResponse, KeyboardInteractiveRequest, OpenFailureReason, PasswordRequest, Phase,
-    ReplyToken, RequestToken, Server,
+    Action, AuthMethods, ChannelId, Closed, DisconnectReason, Endpoint, Event, GlobalReplyToken,
+    InfoRequest, InfoResponse, KeyboardInteractiveRequest, NoneRequest, OpenFailureReason,
+    PasswordRequest, Phase, ReplyToken, RequestToken, Server,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
@@ -80,6 +80,9 @@ pub enum Accepted<IO, T> {
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum AuthRequest {
+    /// A `none` request, which only a server built with
+    /// [`none_requests(true)`](justssh::ServerConfigBuilder::none_requests) hands over.
+    None(NoneRequest),
     Password(PasswordRequest),
     /// A keyboard-interactive attempt (RFC 4256): `authenticate` may ask the client rounds of
     /// questions through the [`Challenge`] before it gives its verdict, as x/crypto/ssh's
@@ -103,8 +106,9 @@ impl Challenge {
     /// answers are awaited, so a verdict it gives meanwhile ends the attempt at once. If the
     /// client's answers do not match the round, the attempt counts as a failure and [`accept`]
     /// drops `authenticate`; if the client sends a new request in their place, [`accept`] drops
-    /// it without counting the attempt and judges the new request; if the connection ends,
-    /// [`accept`] drops it too, as when a deadline passes, and returns how it ended.
+    /// it without counting the attempt and judges the new request; if the connection ends, as it
+    /// does when that request names another user or a deadline passes, [`accept`] drops it too
+    /// and returns how it ended.
     pub async fn ask(&mut self, round: InfoRequest) -> Option<InfoResponse> {
         let (answers, answered) = oneshot::channel();
         self.rounds.send((round, answers)).await.ok()?;
@@ -112,9 +116,15 @@ impl Challenge {
     }
 }
 
+enum Pending {
+    None(NoneRequest),
+    Password(PasswordRequest),
+    KeyboardInteractive(KeyboardInteractiveRequest),
+}
+
 #[derive(Default)]
 struct Sorted {
-    pending: Option<Result<PasswordRequest, KeyboardInteractiveRequest>>,
+    pending: Option<Pending>,
     answers: Option<InfoResponse>,
     closed: Option<Closed>,
 }
@@ -134,8 +144,11 @@ where
     for action in actions {
         match action {
             Action::Write(bytes) => out.extend_from_slice(&bytes),
-            Action::PasswordRequest(request) => sorted.pending = Some(Ok(request)),
-            Action::KeyboardInteractiveRequest(request) => sorted.pending = Some(Err(request)),
+            Action::NoneRequest(request) => sorted.pending = Some(Pending::None(request)),
+            Action::PasswordRequest(request) => sorted.pending = Some(Pending::Password(request)),
+            Action::KeyboardInteractiveRequest(request) => {
+                sorted.pending = Some(Pending::KeyboardInteractive(request))
+            }
             Action::InfoResponse(response) => sorted.answers = Some(response),
             Action::KeyboardInteractiveEnded => {}
             Action::Closed(c) => sorted.closed = Some(c),
@@ -253,8 +266,14 @@ pub enum Verdict<T> {
     /// The client is authenticated; [`accept`] returns the value with the connection.
     Accept(T),
     /// The attempt failed: the client may try again until the server's `max_auth_tries` is
-    /// reached, which ends the connection with `too many authentication failures`.
+    /// reached, which ends the connection with `too many authentication failures`. The client's
+    /// first `none` request is not counted when nothing has failed before it. The client is told
+    /// the methods of the last [`RejectWith`](Verdict::RejectWith), or before one every method
+    /// the server offers.
     Reject,
+    /// The attempt failed as with [`Reject`](Verdict::Reject), and from now on only these methods
+    /// may continue, as [`Event::AuthRejectedWith`] says.
+    RejectWith(AuthMethods),
     /// The connection ends at once with `SSH_MSG_DISCONNECT` carrying `reason` and
     /// `description` as given, without counting a failure; [`accept`] returns
     /// [`Closed::Requested`] with `reason`.
@@ -306,8 +325,9 @@ where
         if let Some(request) = sorted.pending {
             let (challenge, rounds) = mpsc::channel(1);
             let request = match request {
-                Ok(password) => AuthRequest::Password(password),
-                Err(request) => {
+                Pending::None(request) => AuthRequest::None(request),
+                Pending::Password(request) => AuthRequest::Password(request),
+                Pending::KeyboardInteractive(request) => {
                     AuthRequest::KeyboardInteractive(request, Challenge { rounds: challenge })
                 }
             };
@@ -327,6 +347,9 @@ where
                     server.process(Event::AuthAccepted)
                 }
                 Judged::Verdict(Verdict::Reject) => server.process(Event::AuthRejected),
+                Judged::Verdict(Verdict::RejectWith(methods)) => {
+                    server.process(Event::AuthRejectedWith(methods))
+                }
                 Judged::Verdict(Verdict::Refuse {
                     reason,
                     description,
