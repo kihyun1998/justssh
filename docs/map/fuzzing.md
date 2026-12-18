@@ -10,7 +10,7 @@ How the libFuzzer targets in `fuzz/` check the wire decoders and the transport's
 
 ## The consumer, played from the input
 
-The server in user authentication offers `password` and `keyboard-interactive`, and the target answers what it asks the consumer. Where the first byte, divided by six, is odd, the server also hands `none` requests over. After a message that leaves a `NoneRequest`, a `PasswordRequest`, a `KeyboardInteractiveRequest` or an `InfoResponse`, the next input byte is the consumer's answer: `% 4` of 0 sends a round of `/ 4 % 4` questions where a round may follow, 1 accepts, 3 refuses, anything else rejects; a 2 whose bit 4 is set rejects with a method list, `password` in it where bit 8 is set and `keyboard-interactive` where bit 16 is. Without that byte the target stops, since the server would wait. An acceptance must leave the server connected and a refusal must close it; both are checked beside the five checks below. This is what lets fuzz input reach a server's `INFO_RESPONSE` parsing, a new request abandoning a round, and the cap of 128 attempts checked when a request arrives; that cap needs more than 128 messages, which is why the target takes up to 256. While a round is out the server also takes 61, and a 50 or 61 ends the round in the target's view; a server that kept taking 61 after that is caught (measured by leaving the answers owed after a mismatch in `transport/mod.rs`: the kept mismatch input then fails the target).
+The server in user authentication offers `password` and `keyboard-interactive`, and the target answers what it asks the consumer. Where the first byte, divided by six, is odd, the server also hands `none` requests over. After a message that leaves a `NoneRequest`, a `PasswordRequest`, a `KeyboardInteractiveRequest` or an `InfoResponse`, the next input byte is the consumer's answer: `% 4` of 0 sends a round of `/ 4 % 4` questions where a round may follow, 1 accepts, 3 refuses, anything else rejects; a 2 whose bit 4 is set rejects with a method list, `password` in it where bit 8 is set and `keyboard-interactive` where bit 16 is, or answers with partial success and that list where bit 32 is set too. Without that byte the target stops, since the server would wait. An acceptance must leave the server connected and a refusal must close it; both are checked beside the five checks below. This is what lets fuzz input reach a server's `INFO_RESPONSE` parsing, a new request abandoning a round, and the cap of 128 attempts checked when a request arrives; that cap needs more than 128 messages, which is why the target takes up to 256. While a round is out the server also takes 61, and a 50 or 61 ends the round in the target's view; a server that kept taking 61 after that is caught (measured by leaving the answers owed after a mismatch in `transport/mod.rs`: the kept mismatch input then fails the target).
 
 The target returns what the receiving side asked or reported, its writes left out, so `fuzz_regressions.rs` can assert that a kept input still reaches a round, not only that it passes.
 
@@ -21,7 +21,7 @@ The target holds a second table of which numbers each side takes in each place (
 - After authentication, a number the wire crate does not decode is answered with `UNIMPLEMENTED` and does not end it.
 - A server ignores a `USERAUTH_REQUEST` after authentication: no reply, and the connection stays.
 - A `USERAUTH_REQUEST` whose user name differs from the first one's ends a server's connection.
-- A method left out of the last method list does not reach the consumer. The target follows the list apart from the server.
+- A method left out of the last method list does not reach the consumer, nor does a `none` after a partial success. The target follows the list and the partial success apart from the server.
 
 It follows the side's state only as far as it can: a `KEXINIT` that does not end the connection starts a key exchange, and the target stops checking once the peer's half of the exchange is taken, since what follows is no longer plaintext the target can build.
 
@@ -41,7 +41,8 @@ An input that crashed a target is kept in `fuzz/regressions/<target>/`, as bytes
 - 60 and 61 after it;
 - 61 to a server in authentication with no keyboard-interactive round out;
 - a keyboard-interactive round answered and accepted, answers that do not match the round, a round abandoned by a new request, and abandoned rounds reaching the attempt cap, each also asserted by what it reaches;
-- a user name changed between requests, a `none` answered with a method list, and a method that one list leaves out and the next brings back, asserted the same way.
+- a user name changed between requests, a `none` answered with a method list, and a method that one list leaves out and the next brings back, asserted the same way;
+- a password answered with partial success, after which neither a `none` nor the password left out of the list reaches the consumer and a keyboard-interactive attempt does, asserted the same way.
 
 `.github/workflows/fuzz.yml` fuzzes each file in `fuzz/fuzz_targets/` for 300 s every night and on demand, keeping its corpus in the Actions cache and uploading a crashing input. It is not a pull-request gate.
 

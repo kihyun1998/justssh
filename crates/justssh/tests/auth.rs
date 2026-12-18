@@ -272,6 +272,7 @@ fn a_verdict_with_nothing_pending_is_an_unexpected_event() {
         Event::AuthAccepted,
         Event::AuthRejected,
         Event::AuthRejectedWith(PASSWORD_ONLY),
+        Event::AuthPartialSuccess(PASSWORD_ONLY),
         Event::AuthRefused {
             reason: DisconnectReason::BY_APPLICATION,
             description: "refused",
@@ -1190,6 +1191,25 @@ fn assert_keyboard_interactive_is_left_out(server: &mut Server, client: &mut Cli
     assert_eq!(named(&x), ["password"]);
 }
 
+fn assert_ended_by_too_many_attempts(x: &Exchange, after: &str) {
+    match x.replies.last() {
+        Some(Message::Disconnect(d)) => {
+            assert_eq!(d.reason, 2, "{after}");
+            assert_eq!(d.description, "too many authentication attempts", "{after}");
+        }
+        other => panic!("{after}: expected a disconnect last, got {other:?}"),
+    }
+    assert_eq!(
+        closed(&x.server),
+        Some(&Closed::Local {
+            reason: DisconnectReason::PROTOCOL_ERROR,
+            error: Error::TooManyAuthAttempts,
+            phase: Phase::Auth,
+        }),
+        "{after}"
+    );
+}
+
 fn assert_ended_by_too_many_failures(x: &Exchange, after: &str) {
     assert_eq!(
         closed(&x.server),
@@ -1276,19 +1296,27 @@ fn a_listed_method_the_configuration_does_not_offer_is_neither_named_nor_accepte
     assert_keyboard_interactive_is_left_out(&mut server, &mut client);
 }
 
-#[test]
-fn an_empty_list_is_sent_as_an_empty_name_list_and_no_method_continues() {
-    let (mut server, mut client) = kbd_at_auth(6);
-    deliver(&mut server, &mut client, &[password(b"wrong")]);
-    let actions = server.process(Event::AuthRejectedWith(AuthMethods::new()));
-    let sent: Vec<_> = actions
+fn raw_replies(server: &mut Server, client: &mut Client, event: Event<'_>) -> Vec<Action> {
+    server
+        .process(event)
         .iter()
         .filter_map(|a| match a {
             Action::Write(b) => Some(client.process(Event::Received(b))),
             _ => None,
         })
         .flatten()
-        .collect();
+        .collect()
+}
+
+#[test]
+fn an_empty_list_is_sent_as_an_empty_name_list_and_no_method_continues() {
+    let (mut server, mut client) = kbd_at_auth(6);
+    deliver(&mut server, &mut client, &[password(b"wrong")]);
+    let sent = raw_replies(
+        &mut server,
+        &mut client,
+        Event::AuthRejectedWith(AuthMethods::new()),
+    );
     assert!(
         matches!(&sent[..], [Action::RawReceived(p)] if p[..] == [51, 0, 0, 0, 0, 0]),
         "{sent:?}"
@@ -1500,4 +1528,133 @@ fn a_none_in_place_of_the_answers_abandons_the_attempt_and_reaches_the_consumer(
 #[should_panic(expected = "offer password or keyboard-interactive")]
 fn handing_none_requests_over_does_not_stand_in_for_a_method() {
     server_with(|b| b.password(false).none_requests(true));
+}
+
+const KBD_LIST: AuthMethods = AuthMethods::new().keyboard_interactive(true);
+
+fn partial_successes(x: &Exchange) -> Vec<Vec<String>> {
+    x.replies
+        .iter()
+        .filter_map(|m| match m {
+            Message::UserauthFailure(f) if f.partial_success => Some(f.methods.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn after_a_partial_success(
+    edit: impl FnOnce(justssh::ServerConfigBuilder) -> justssh::ServerConfigBuilder,
+) -> (Server, Client) {
+    let (mut server, mut client) = at_auth_with(|b| edit(b.keyboard_interactive(true)));
+    deliver(&mut server, &mut client, &[password(b"pw")]);
+    let x = answer(
+        &mut server,
+        &mut client,
+        Event::AuthPartialSuccess(KBD_LIST),
+    );
+    assert_eq!(partial_successes(&x), [["keyboard-interactive"]]);
+    assert_eq!(x.replies.len(), 1, "{:?}", x.replies);
+    assert_eq!(closed(&x.server), None);
+    (server, client)
+}
+
+#[test]
+fn a_password_answered_with_partial_success_names_the_list_and_the_next_method_authenticates() {
+    let (mut server, mut client) = after_a_partial_success(|b| b);
+    let x = deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    assert_eq!(kbd_requests(&x.server), [USER.to_vec()]);
+    let x = answer(&mut server, &mut client, Event::AuthAccepted);
+    assert!(matches!(x.replies[..], [Message::UserauthSuccess(_)]));
+    assert_eq!(server.phase(), Phase::Connected);
+}
+
+#[test]
+fn a_method_left_out_by_a_partial_success_fails_without_reaching_the_consumer() {
+    let (mut server, mut client) =
+        after_a_partial_success(|b| b.max_auth_tries(std::num::NonZeroU32::new(3).unwrap()));
+    let x = deliver(&mut server, &mut client, &[password(b"pw")]);
+    assert!(password_requests(&x.server).is_empty());
+    assert_eq!(named(&x), ["keyboard-interactive"]);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    let x = answer(&mut server, &mut client, Event::AuthRejected);
+    assert_eq!(named(&x), ["keyboard-interactive"], "a plain rejection");
+    let x = deliver(&mut server, &mut client, &[password(b"pw")]);
+    assert!(password_requests(&x.server).is_empty());
+    assert_ended_by_too_many_failures(&x, "the third failure");
+}
+
+#[test]
+fn a_partial_success_is_not_counted_against_max_auth_tries() {
+    let (mut server, mut client) =
+        after_a_partial_success(|b| b.max_auth_tries(std::num::NonZeroU32::new(1).unwrap()));
+    let x = deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    assert_eq!(kbd_requests(&x.server).len(), 1);
+    let x = answer(&mut server, &mut client, Event::AuthRejected);
+    assert_ended_by_too_many_failures(&x, "the first failure");
+}
+
+#[test]
+fn partial_successes_count_toward_the_cap_of_128_attempts() {
+    let (mut server, mut client) =
+        at_auth_with(|b| b.keyboard_interactive(true).unlimited_auth_tries());
+    for attempt in 1..=128 {
+        let x = deliver(&mut server, &mut client, &[password(b"pw")]);
+        assert_eq!(password_requests(&x.server).len(), 1, "attempt {attempt}");
+        let x = answer(&mut server, &mut client, Event::AuthPartialSuccess(BOTH));
+        assert_eq!(partial_successes(&x), [OFFERED], "attempt {attempt}");
+        if attempt < 128 {
+            assert_eq!(closed(&x.server), None, "attempt {attempt}");
+        } else {
+            assert_ended_by_too_many_attempts(&x, "the 128th attempt");
+        }
+    }
+}
+
+#[test]
+fn a_keyboard_interactive_attempt_succeeds_partially_while_answers_are_owed() {
+    let (mut server, mut client) = answers_owed();
+    let x = answer(
+        &mut server,
+        &mut client,
+        Event::AuthPartialSuccess(PASSWORD_ONLY),
+    );
+    assert_eq!(partial_successes(&x), [["password"]]);
+    assert_eq!(closed(&x.server), None);
+    let x = deliver(&mut server, &mut client, &[password(b"pw")]);
+    assert_eq!(password_requests(&x.server).len(), 1);
+}
+
+#[test]
+fn a_none_after_a_partial_success_no_longer_reaches_the_consumer() {
+    let (mut server, mut client) = after_a_partial_success(|b| {
+        b.none_requests(true)
+            .max_auth_tries(std::num::NonZeroU32::new(1).unwrap())
+    });
+    let x = deliver(&mut server, &mut client, &[none()]);
+    assert!(none_requests(&x.server).is_empty());
+    assert_eq!(named(&x), ["keyboard-interactive"]);
+    assert_eq!(closed(&x.server), None, "the first none is still free");
+    let x = deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    assert_eq!(kbd_requests(&x.server).len(), 1);
+}
+
+#[test]
+fn a_partial_success_list_is_cut_down_to_the_methods_offered_and_may_be_empty() {
+    let (mut server, mut client) = at_auth(6);
+    deliver(&mut server, &mut client, &[password(b"pw")]);
+    let x = answer(&mut server, &mut client, Event::AuthPartialSuccess(BOTH));
+    assert_eq!(partial_successes(&x), [["password"]]);
+    assert_keyboard_interactive_is_left_out(&mut server, &mut client);
+
+    let (mut server, mut client) = kbd_at_auth(6);
+    deliver(&mut server, &mut client, &[password(b"pw")]);
+    let sent = raw_replies(
+        &mut server,
+        &mut client,
+        Event::AuthPartialSuccess(AuthMethods::new()),
+    );
+    assert!(
+        matches!(&sent[..], [Action::RawReceived(p)] if p[..] == [51, 0, 0, 0, 0, 1]),
+        "{sent:?}"
+    );
 }

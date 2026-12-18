@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use justssh::requests::{self, Env, ExitStatus, PtyReq};
 use justssh::{
-    Closed, DisconnectReason, EcdsaCurve, Error, HostKey, InfoRequest, Phase, PrivateKey, Prompt,
-    Server, ServerConfig, ServerConfigBuilder, Zeroizing,
+    AuthMethods, Closed, DisconnectReason, EcdsaCurve, Error, HostKey, InfoRequest, Phase,
+    PrivateKey, Prompt, Server, ServerConfig, ServerConfigBuilder, Zeroizing,
 };
 use justssh_tokio::{Accepted, AuthRequest, Deadlines, Session, Verdict};
 use tokio::net::TcpListener;
@@ -84,7 +84,7 @@ async fn ssh_with(port: u16, password: &str, options: &[&str]) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-async fn ssh_keyboard_interactive(port: u16) -> String {
+async fn ssh_answering(port: u16, methods: &str) -> String {
     let known_hosts = std::env::temp_dir().join(format!("justssh-known-hosts-{port}"));
     let askpass =
         std::env::temp_dir().join(format!("justssh-askpass-kbd-{port}-{}", std::process::id()));
@@ -106,7 +106,8 @@ async fn ssh_keyboard_interactive(port: u16) -> String {
             .args(["-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=10"])
             .arg("-o")
             .arg(format!("UserKnownHostsFile={}", known_hosts.display()))
-            .args(["-o", "PreferredAuthentications=keyboard-interactive"])
+            .arg("-o")
+            .arg(format!("PreferredAuthentications={methods}"))
             .args(["-o", "NumberOfPasswordPrompts=1"])
             .env("SSH_ASKPASS", &askpass)
             .env("SSH_ASKPASS_REQUIRE", "force")
@@ -123,19 +124,34 @@ async fn ssh_keyboard_interactive(port: u16) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+type Answered = Result<(Vec<&'static str>, Vec<u8>, Vec<Vec<u8>>), String>;
+
 async fn accept_keyboard_interactive(
     rounds: Vec<InfoRequest>,
-) -> (u16, JoinHandle<Result<(Vec<u8>, Vec<Vec<u8>>), String>>) {
+    after_password: Option<AuthMethods>,
+) -> (u16, JoinHandle<Answered>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let mut server = Server::new(config(|b| b.password(false).keyboard_interactive(true)));
-        let accepted = justssh_tokio::accept(stream, &mut server, &Deadlines::new(), move |r| {
+        let mut server = Server::new(config(|b| {
+            b.password(after_password.is_some())
+                .keyboard_interactive(true)
+        }));
+        let mut methods = Vec::new();
+        let accepted = justssh_tokio::accept(stream, &mut server, &Deadlines::new(), |r| {
             let rounds = rounds.clone();
+            methods.push(match &r {
+                AuthRequest::Password(_) => "password",
+                AuthRequest::KeyboardInteractive(..) => "keyboard-interactive",
+                _ => "other",
+            });
             async move {
                 let AuthRequest::KeyboardInteractive(r, mut challenge) = r else {
-                    return Verdict::Reject;
+                    return match (r, after_password) {
+                        (AuthRequest::Password(_), Some(list)) => Verdict::PartialSuccess(list),
+                        _ => Verdict::Reject,
+                    };
                 };
                 let mut heard = Vec::new();
                 for round in rounds {
@@ -149,7 +165,7 @@ async fn accept_keyboard_interactive(
         })
         .await;
         match accepted {
-            Ok(Accepted::Authenticated { value, .. }) => Ok(value),
+            Ok(Accepted::Authenticated { value, .. }) => Ok((methods, value.0, value.1)),
             other => Err(format!("{other:?}")),
         }
     });
@@ -174,8 +190,8 @@ async fn openssh_authenticates_with_one_keyboard_interactive_round() {
         Vec::new(),
         vec![Prompt::new(b"Password: ".to_vec(), false)],
     );
-    let (port, task) = accept_keyboard_interactive(vec![round.clone()]).await;
-    let log = ssh_keyboard_interactive(port).await;
+    let (port, task) = accept_keyboard_interactive(vec![round.clone()], None).await;
+    let log = ssh_answering(port, "keyboard-interactive").await;
     assert!(
         log.contains("Authenticated to 127.0.0.1") && log.contains("keyboard-interactive"),
         "not authenticated:\n{log}"
@@ -184,6 +200,7 @@ async fn openssh_authenticates_with_one_keyboard_interactive_round() {
     assert_eq!(
         accepted.unwrap(),
         (
+            vec!["keyboard-interactive"],
             KBD_USER.as_bytes().to_vec(),
             vec![asked_as(&round.prompts()[0])]
         )
@@ -207,8 +224,8 @@ async fn openssh_authenticates_through_several_keyboard_interactive_rounds() {
             vec![Prompt::new(b"PIN: ".to_vec(), false)],
         ),
     ];
-    let (port, task) = accept_keyboard_interactive(rounds.clone()).await;
-    let log = ssh_keyboard_interactive(port).await;
+    let (port, task) = accept_keyboard_interactive(rounds.clone(), None).await;
+    let log = ssh_answering(port, "keyboard-interactive").await;
     assert!(
         log.contains("Authenticated to 127.0.0.1"),
         "not authenticated:\n{log}"
@@ -219,7 +236,36 @@ async fn openssh_authenticates_through_several_keyboard_interactive_rounds() {
         .flat_map(|r| r.prompts())
         .map(asked_as)
         .collect();
-    assert_eq!(accepted.unwrap().1, answered);
+    assert_eq!(accepted.unwrap().2, answered);
+}
+
+#[tokio::test]
+async fn openssh_goes_on_to_keyboard_interactive_after_a_password_answered_with_partial_success() {
+    let round = InfoRequest::new(
+        Vec::new(),
+        Vec::new(),
+        vec![Prompt::new(b"OTP: ".to_vec(), false)],
+    );
+    let (port, task) = accept_keyboard_interactive(
+        vec![round.clone()],
+        Some(AuthMethods::new().keyboard_interactive(true)),
+    )
+    .await;
+    let log = ssh_answering(port, "password,keyboard-interactive").await;
+    assert!(
+        log.contains("Authenticated using \"password\" with partial success.")
+            && log.contains("Authenticated to 127.0.0.1"),
+        "not authenticated after the partial success:\n{log}"
+    );
+    let accepted = timeout(LIMIT, task).await.unwrap().unwrap();
+    assert_eq!(
+        accepted.unwrap(),
+        (
+            vec!["password", "keyboard-interactive"],
+            KBD_USER.as_bytes().to_vec(),
+            vec![asked_as(&round.prompts()[0])]
+        )
+    );
 }
 
 /// The accepted value, or how the connection closed before authentication.

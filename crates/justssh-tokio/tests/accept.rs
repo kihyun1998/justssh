@@ -755,38 +755,56 @@ async fn a_deadline_cutting_a_rounds_write_ends_accept_without_writing_again() {
     client.abort();
 }
 
+fn accept_recording<R: Send + 'static>(
+    io: DuplexStream,
+    config: ServerConfig,
+    mut judge: impl FnMut(&AuthRequest) -> (R, Verdict<()>) + Send + 'static,
+) -> tokio::task::JoinHandle<(Accepted<DuplexStream, ()>, Vec<R>)> {
+    tokio::spawn(async move {
+        let mut server = Server::new(config);
+        let mut asked = Vec::new();
+        let accepted = justssh_tokio::accept(io, &mut server, &Deadlines::new(), |request| {
+            let (record, verdict) = judge(&request);
+            asked.push(record);
+            async { verdict }
+        })
+        .await
+        .unwrap();
+        (accepted, asked)
+    })
+}
+
+async fn authenticated<R>(
+    server: tokio::task::JoinHandle<(Accepted<DuplexStream, ()>, Vec<R>)>,
+) -> Vec<R> {
+    let (accepted, asked) = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("accept is still waiting")
+        .unwrap();
+    assert!(
+        matches!(accepted, Accepted::Authenticated { .. }),
+        "{accepted:?}"
+    );
+    asked
+}
+
 #[tokio::test]
 async fn a_none_answered_with_a_list_leads_the_client_to_a_method_in_it() {
     let (server_io, client_io) = tokio::io::duplex(1 << 16);
-    let server = tokio::spawn(async move {
-        let config = builder()
-            .keyboard_interactive(true)
-            .none_requests(true)
-            .build();
-        let mut server = Server::new(config);
-        let mut asked = Vec::new();
-        let accepted =
-            justssh_tokio::accept(server_io, &mut server, &Deadlines::new(), |request| {
-                let (method, user, verdict) = match &request {
-                    AuthRequest::None(r) => (
-                        "none",
-                        r.user().to_vec(),
-                        Verdict::RejectWith(AuthMethods::new().password(true)),
-                    ),
-                    AuthRequest::Password(r) => {
-                        ("password", r.user().to_vec(), Verdict::Accept(()))
-                    }
-                    AuthRequest::KeyboardInteractive(r, _) => {
-                        ("keyboard-interactive", r.user().to_vec(), Verdict::Reject)
-                    }
-                    other => panic!("{other:?}"),
-                };
-                asked.push((method, user));
-                async { verdict }
-            })
-            .await
-            .unwrap();
-        (accepted, asked)
+    let config = builder()
+        .keyboard_interactive(true)
+        .none_requests(true)
+        .build();
+    let server = accept_recording(server_io, config, |request| match request {
+        AuthRequest::None(r) => (
+            ("none", r.user().to_vec()),
+            Verdict::RejectWith(AuthMethods::new().password(true)),
+        ),
+        AuthRequest::Password(r) => (("password", r.user().to_vec()), Verdict::Accept(())),
+        AuthRequest::KeyboardInteractive(r, _) => {
+            (("keyboard-interactive", r.user().to_vec()), Verdict::Reject)
+        }
+        other => panic!("{other:?}"),
     });
     let mut client = Client::new(ClientConfig::builder(b"alice").build());
     let connected = tokio::time::timeout(
@@ -809,16 +827,52 @@ async fn a_none_answered_with_a_list_leads_the_client_to_a_method_in_it() {
         matches!(connected, Connected::Authenticated { .. }),
         "{connected:?}"
     );
-    let (accepted, asked) = tokio::time::timeout(Duration::from_secs(10), server)
+    assert_eq!(
+        authenticated(server).await,
+        [("none", b"alice".to_vec()), ("password", b"alice".to_vec())]
+    );
+}
+
+#[tokio::test]
+async fn a_password_answered_with_partial_success_goes_on_to_a_keyboard_interactive_login() {
+    let (server_io, mut io) = tokio::io::duplex(1 << 16);
+    let config = builder().keyboard_interactive(true).build();
+    let server = accept_recording(server_io, config, |request| match request {
+        AuthRequest::Password(_) => (
+            "password",
+            Verdict::PartialSuccess(AuthMethods::new().keyboard_interactive(true)),
+        ),
+        AuthRequest::KeyboardInteractive(..) => ("keyboard-interactive", Verdict::Accept(())),
+        other => panic!("{other:?}"),
+    });
+    let client_side = async {
+        let mut client = Client::new(ClientConfig::builder(b"alice").build());
+        let first = client.process(Event::Connected);
+        drive(&mut io, &mut client, first, |c, _| c.phase() == Phase::Auth).await;
+        let password = client.auth_password(Zeroizing::new(b"pw".to_vec()));
+        let seen = drive(&mut io, &mut client, password, |_, seen| {
+            seen.iter().any(|a| matches!(a, Action::AuthFailure { .. }))
+        })
+        .await;
+        let next = client.auth_keyboard_interactive();
+        drive(&mut io, &mut client, next, |c, _| {
+            c.phase() == Phase::Connected
+        })
+        .await;
+        seen
+    };
+    let seen = tokio::time::timeout(Duration::from_secs(10), client_side)
         .await
-        .expect("accept is still waiting")
-        .unwrap();
+        .expect("the client is still waiting");
     assert!(
-        matches!(accepted, Accepted::Authenticated { .. }),
-        "{accepted:?}"
+        seen.iter().any(|a| matches!(
+            a,
+            Action::AuthFailure { methods, partial_success: true } if methods == &["keyboard-interactive"]
+        )),
+        "{seen:?}"
     );
     assert_eq!(
-        asked,
-        [("none", b"alice".to_vec()), ("password", b"alice".to_vec())]
+        authenticated(server).await,
+        ["password", "keyboard-interactive"]
     );
 }
