@@ -85,10 +85,12 @@ pub(crate) struct ServerAuth {
     offered: AuthMethods,
     allowed: AuthMethods,
     none_requests: bool,
+    partial_success: bool,
     pub(crate) awaiting: Awaiting,
 }
 
-/// What a failed attempt leads to.
+/// What an attempt answered with `SSH_MSG_USERAUTH_FAILURE`, failed or partly successful, leads
+/// to.
 pub(crate) enum AfterFailure {
     /// Disconnect without a final `SSH_MSG_USERAUTH_FAILURE`.
     TooManyFailures,
@@ -109,6 +111,7 @@ impl ServerAuth {
             offered: AuthMethods::new(),
             allowed: AuthMethods::new(),
             none_requests: false,
+            partial_success: false,
             awaiting: Awaiting::Request,
         }
     }
@@ -128,7 +131,8 @@ impl ServerAuth {
     }
 
     pub(crate) fn judged_by_consumer(&self, method: &str) -> bool {
-        self.allowed.names().any(|m| m == method) || (self.none_requests && method == NONE)
+        self.allowed.names().any(|m| m == method)
+            || (self.none_requests && !self.partial_success && method == NONE)
     }
 
     pub(crate) fn pending(&self) -> bool {
@@ -173,7 +177,19 @@ impl ServerAuth {
         }
         if self.max_tries > 0 && self.failures >= self.max_tries {
             AfterFailure::TooManyFailures
-        } else if self.attempts_exhausted() {
+        } else {
+            self.after_answer()
+        }
+    }
+
+    pub(crate) fn succeeded_partially(&mut self, methods: AuthMethods) -> AfterFailure {
+        self.allow(methods);
+        self.partial_success = true;
+        self.after_answer()
+    }
+
+    fn after_answer(&self) -> AfterFailure {
+        if self.attempts_exhausted() {
             AfterFailure::FailureThenTooManyAttempts
         } else {
             AfterFailure::Failure

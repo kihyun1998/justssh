@@ -187,7 +187,8 @@ impl ServerConfigBuilder {
 
     /// Failed authentication attempts after which the server disconnects. Defaults to 6,
     /// x/crypto/ssh's `MaxAuthTries` default. The client's first `none` request does not count
-    /// when nothing has failed before it.
+    /// when nothing has failed before it, and a partial success
+    /// ([`Event::AuthPartialSuccess`](crate::Event::AuthPartialSuccess)) does not count.
     pub fn max_auth_tries(mut self, limit: NonZeroU32) -> Self {
         self.max_auth_tries = limit.get();
         self
@@ -234,8 +235,9 @@ impl ServerConfigBuilder {
     /// Whether the server offers `keyboard-interactive` authentication (RFC 4256), answered
     /// through [`Action::KeyboardInteractiveRequest`](crate::Action::KeyboardInteractiveRequest).
     /// Defaults to false. `SSH_MSG_USERAUTH_FAILURE` names the methods offered in x/crypto/ssh's
-    /// order: `password`, then `keyboard-interactive`, less any that
-    /// [`Event::AuthRejectedWith`](crate::Event::AuthRejectedWith) left out; a request for a
+    /// order: `password`, then `keyboard-interactive`, less any that the last
+    /// [`Event::AuthRejectedWith`](crate::Event::AuthRejectedWith) or
+    /// [`Event::AuthPartialSuccess`](crate::Event::AuthPartialSuccess) left out; a request for a
     /// method not offered, or left out, counts as a failure.
     pub fn keyboard_interactive(mut self, offer: bool) -> Self {
         self.auth_methods = self.auth_methods.keyboard_interactive(offer);
@@ -244,9 +246,11 @@ impl ServerConfigBuilder {
 
     /// Whether the consumer judges the client's `none` requests, through
     /// [`Action::NoneRequest`](crate::Action::NoneRequest). Defaults to false: the server answers
-    /// each with a failure itself. `none` is never named in `SSH_MSG_USERAUTH_FAILURE` (RFC 4252
-    /// §5.2), and this does not stand in for offering a method. While it is on, a `none` request
-    /// with method data, which RFC 4252 gives it none of, ends the connection as malformed.
+    /// each with a failure itself, as it does with this on once the consumer has answered an
+    /// attempt with [`Event::AuthPartialSuccess`](crate::Event::AuthPartialSuccess). `none` is
+    /// never named in `SSH_MSG_USERAUTH_FAILURE` (RFC 4252 §5.2), and this does not stand in for
+    /// offering a method. While it is on, a `none` request with method data, which RFC 4252 gives
+    /// it none of, ends the connection as malformed.
     pub fn none_requests(mut self, hand_over: bool) -> Self {
         self.none_requests = hand_over;
         self

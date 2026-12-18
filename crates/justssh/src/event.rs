@@ -28,17 +28,34 @@ pub enum Event<'a> {
     /// The consumer rejects the pending attempt; it counts as one failure, however many rounds
     /// it had, except that the client's first `none` request is not counted when nothing has
     /// failed before it. The `SSH_MSG_USERAUTH_FAILURE` names the methods of the last
-    /// [`AuthRejectedWith`](Event::AuthRejectedWith), or before one every method offered.
+    /// [`AuthRejectedWith`](Event::AuthRejectedWith) or
+    /// [`AuthPartialSuccess`](Event::AuthPartialSuccess), or before one every method offered.
     AuthRejected,
     /// The consumer rejects the pending attempt as [`AuthRejected`](Event::AuthRejected) does,
     /// and from now on only these methods may continue: every `SSH_MSG_USERAUTH_FAILURE` names
     /// them, and a request for another method counts as a failure without reaching the consumer,
     /// also when the client sent it before reading the list. `none` requests are outside the
     /// list: a server built with [`none_requests(true)`](crate::ServerConfigBuilder::none_requests)
-    /// hands them over whatever it holds. A method the server does not offer is ignored; an empty
-    /// set lets no method continue. The next list replaces this one and may bring back a method
-    /// it left out.
+    /// hands them over whatever it holds, until an
+    /// [`AuthPartialSuccess`](Event::AuthPartialSuccess). A method the server does not offer is
+    /// ignored; an empty set lets no method continue. The next list, given with this or with
+    /// [`AuthPartialSuccess`](Event::AuthPartialSuccess), replaces this one and may bring back a
+    /// method it left out.
     AuthRejectedWith(AuthMethods),
+    /// The consumer answers the pending attempt with partial success (RFC 4252 §5.1): it
+    /// succeeded, and authentication continues with one of these methods. The
+    /// `SSH_MSG_USERAUTH_FAILURE` sent has `partial_success` set, and the attempt is not counted
+    /// against `max_auth_tries`, although it counts toward the cap of 128 attempts as every
+    /// request does. The methods are a list as for [`AuthRejectedWith`](Event::AuthRejectedWith),
+    /// in force until the next one, with one difference: from now on a `none` request no longer
+    /// reaches the consumer, even with
+    /// [`none_requests(true)`](crate::ServerConfigBuilder::none_requests), and is answered with a
+    /// failure. A method that already succeeded may be listed again; RFC 4252 §5.1 says it
+    /// should not be unless it is to be performed again. Given while the client still owes the
+    /// answers to a round, it ends that keyboard-interactive attempt at once, and answers that
+    /// arrive afterwards end the connection, as they do after an early
+    /// [`AuthRejected`](Event::AuthRejected).
+    AuthPartialSuccess(AuthMethods),
     /// The consumer refuses the pending attempt: the connection ends at once with
     /// `SSH_MSG_DISCONNECT` carrying `reason` and `description` as given, and the attempt is
     /// not counted as a failure.
@@ -69,17 +86,18 @@ pub enum Action {
     /// A client sent a `none` request (RFC 4252 §5.2), and the server was built with
     /// [`none_requests(true)`](crate::ServerConfigBuilder::none_requests). Nothing further is
     /// processed until the consumer answers with [`Event::AuthAccepted`], which authenticates
-    /// the client, [`Event::AuthRejected`], [`Event::AuthRejectedWith`] or
-    /// [`Event::AuthRefused`].
+    /// the client, [`Event::AuthRejected`], [`Event::AuthRejectedWith`],
+    /// [`Event::AuthPartialSuccess`] or [`Event::AuthRefused`]. None comes after a partial
+    /// success.
     NoneRequest(NoneRequest),
     /// A client asks to authenticate with a password. Nothing further is processed until the
     /// consumer answers with [`Event::AuthAccepted`], [`Event::AuthRejected`],
-    /// [`Event::AuthRejectedWith`] or [`Event::AuthRefused`].
+    /// [`Event::AuthRejectedWith`], [`Event::AuthPartialSuccess`] or [`Event::AuthRefused`].
     PasswordRequest(PasswordRequest),
     /// A client asks to authenticate with keyboard-interactive (RFC 4256). Nothing further is
     /// processed until the consumer answers with a round, [`Event::AuthInfoRequest`], or a
-    /// verdict, [`Event::AuthAccepted`], [`Event::AuthRejected`], [`Event::AuthRejectedWith`] or
-    /// [`Event::AuthRefused`].
+    /// verdict, [`Event::AuthAccepted`], [`Event::AuthRejected`], [`Event::AuthRejectedWith`],
+    /// [`Event::AuthPartialSuccess`] or [`Event::AuthRefused`].
     KeyboardInteractiveRequest(KeyboardInteractiveRequest),
     /// The client's answers to the last round of keyboard-interactive questions. Nothing further
     /// is processed until the consumer answers with another round or a verdict, as for

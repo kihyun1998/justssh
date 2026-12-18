@@ -364,6 +364,17 @@ impl Transport {
                 }
                 self.reject();
             }
+            Event::AuthPartialSuccess(methods) if self.verdict_due() => {
+                self.end_pending();
+                let auth = self
+                    .auth
+                    .as_mut()
+                    .expect("only a server has a pending attempt");
+                let after = auth.succeeded_partially(methods);
+                let names = auth.allowed_names();
+                self.send_failure(after, names, true);
+                self.drain();
+            }
             Event::AuthRefused {
                 reason,
                 description,
@@ -1282,12 +1293,17 @@ impl Transport {
             return;
         };
         let after = auth.failed(method);
+        let names = auth.allowed_names();
+        self.send_failure(after, names, false);
+    }
+
+    fn send_failure(&mut self, after: AfterFailure, methods: Vec<String>, partial_success: bool) {
         if let AfterFailure::TooManyFailures = after {
             return self.fail(DisconnectReason::PROTOCOL_ERROR, Error::TooManyAuthFailures);
         }
-        let methods = auth.allowed_names();
         self.send(&Message::UserauthFailure(UserauthFailure::new(
-            methods, false,
+            methods,
+            partial_success,
         )));
         if let AfterFailure::FailureThenTooManyAttempts = after {
             self.fail(DisconnectReason::PROTOCOL_ERROR, Error::TooManyAuthAttempts);

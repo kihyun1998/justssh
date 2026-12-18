@@ -81,7 +81,8 @@ pub enum Accepted<IO, T> {
 #[derive(Debug)]
 pub enum AuthRequest {
     /// A `none` request, which only a server built with
-    /// [`none_requests(true)`](justssh::ServerConfigBuilder::none_requests) hands over.
+    /// [`none_requests(true)`](justssh::ServerConfigBuilder::none_requests) hands over, and only
+    /// before a [`Verdict::PartialSuccess`].
     None(NoneRequest),
     Password(PasswordRequest),
     /// A keyboard-interactive attempt (RFC 4256): `authenticate` may ask the client rounds of
@@ -268,12 +269,16 @@ pub enum Verdict<T> {
     /// The attempt failed: the client may try again until the server's `max_auth_tries` is
     /// reached, which ends the connection with `too many authentication failures`. The client's
     /// first `none` request is not counted when nothing has failed before it. The client is told
-    /// the methods of the last [`RejectWith`](Verdict::RejectWith), or before one every method
-    /// the server offers.
+    /// the methods of the last [`RejectWith`](Verdict::RejectWith) or
+    /// [`PartialSuccess`](Verdict::PartialSuccess), or before one every method the server offers.
     Reject,
     /// The attempt failed as with [`Reject`](Verdict::Reject), and from now on only these methods
     /// may continue, as [`Event::AuthRejectedWith`] says.
     RejectWith(AuthMethods),
+    /// The attempt succeeded, but authentication continues with one of these methods: the client
+    /// is told so, the attempt is not counted against `max_auth_tries`, and [`accept`] goes on
+    /// with the client's next request, as [`Event::AuthPartialSuccess`] says.
+    PartialSuccess(AuthMethods),
     /// The connection ends at once with `SSH_MSG_DISCONNECT` carrying `reason` and
     /// `description` as given, without counting a failure; [`accept`] returns
     /// [`Closed::Requested`] with `reason`.
@@ -349,6 +354,9 @@ where
                 Judged::Verdict(Verdict::Reject) => server.process(Event::AuthRejected),
                 Judged::Verdict(Verdict::RejectWith(methods)) => {
                     server.process(Event::AuthRejectedWith(methods))
+                }
+                Judged::Verdict(Verdict::PartialSuccess(methods)) => {
+                    server.process(Event::AuthPartialSuccess(methods))
                 }
                 Judged::Verdict(Verdict::Refuse {
                     reason,
