@@ -4,12 +4,12 @@ use std::future::Future;
 use std::io;
 
 use justssh::{
-    Action, Client, Closed, DisconnectReason, Event, InfoRequest, Phase, PrivateKey, Zeroizing,
+    Action, Client, Closed, DisconnectReason, Event, InfoRequest, PrivateKey, Zeroizing,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use tokio::time::{Instant, timeout_at};
+use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::{Deadlines, write};
+use crate::Deadlines;
+use crate::login::{Attempt, Login, LoginHandler, Opened, within};
 
 /// Authentication attempts of any outcome after which [`connect`] gives up.
 const MAX_TRIED: usize = 64;
@@ -176,12 +176,13 @@ impl<'a> Picker<'a> {
 /// Runs `client` over `io` through the handshake and user authentication, and returns as soon
 /// as the server accepts. It tries `none` first, then each of `methods` in order that the
 /// server allows and that has not failed. `handler` judges the host key and answers
-/// keyboard-interactive questions, and may take as long as it needs.
+/// keyboard-interactive questions, and may take as long as it needs. A [`Login`] leaves the choice
+/// of each attempt to the caller instead.
 ///
 /// An I/O error, or the peer closing the stream without `SSH_MSG_DISCONNECT`, is returned as
 /// `Err`; `client.phase()` then tells where the connection was.
 pub async fn connect<IO, H>(
-    mut io: IO,
+    io: IO,
     client: &mut Client,
     deadlines: &Deadlines,
     methods: &[AuthMethod],
@@ -191,152 +192,96 @@ where
     IO: AsyncRead + AsyncWrite + Unpin,
     H: ClientHandler,
 {
-    let start = Instant::now();
-    let mut buf = vec![0u8; 32 * 1024];
-    let mut events = Vec::new();
+    let mut login = match Login::open(io, client, deadlines, Connecting(handler)).await? {
+        Opened::Ready(login) => login,
+        Opened::Closed(closed) => return Ok(Connected::Closed(closed)),
+    };
     let mut picker = Picker::new(methods);
-    let mut auth_started = false;
-    let mut exhausted = false;
     let mut keys: Option<KeyQueue> = None;
-    let mut deadline = None;
-    let mut actions = client.process(Event::Connected);
+    let mut actions = login.client.auth_none();
     loop {
-        if client.phase() != Phase::Closed {
-            deadline = deadlines.until(start, client.phase());
-        }
-        let mut out = Vec::new();
-        let mut host_key = None;
-        let mut questions = None;
-        let mut failure = None;
-        let mut key_refused = false;
-        let mut closed = None;
-        for action in actions {
-            match action {
-                Action::Write(bytes) => out.extend_from_slice(&bytes),
-                Action::VerifyHostKey { key } => host_key = Some(key),
-                Action::KeyboardInteractive(request) => questions = Some(request),
-                Action::AuthBanner { message } => handler.banner(&message),
-                Action::AuthFailure {
-                    methods,
-                    partial_success,
-                } => {
-                    questions = None;
-                    failure = Some((methods, partial_success));
-                }
-                Action::PublicKeyRefused { .. } => key_refused = true,
-                Action::Closed(c) => closed = Some(c),
-                other => events.push(other),
+        let (allowed, partial_success) = match (login.run(actions).await?, keys.as_mut()) {
+            (Attempt::Authenticated, _) => {
+                let (io, events) = login.finish();
+                return Ok(Connected::Authenticated { io, events });
             }
-        }
-        if !out.is_empty() && !write(&mut io, &out, deadline).await? {
-            let closed = closed.or_else(|| {
-                client
-                    .process(Event::DeadlineExceeded)
-                    .into_iter()
-                    .find_map(|a| match a {
-                        Action::Closed(c) => Some(c),
-                        _ => None,
-                    })
-            });
-            return Ok(Connected::Closed(
-                closed.expect("a deadline ends the connection"),
-            ));
-        }
-        if let Some(closed) = closed {
-            if exhausted {
-                return Ok(Connected::NoMethodLeft {
-                    tried: picker.tried,
-                    allowed: picker.allowed,
-                });
+            (Attempt::Closed(closed), _) => return Ok(Connected::Closed(closed)),
+            (Attempt::Questions(request), _) => {
+                let answers = within(login.deadline, login.handler.0.answer(&request)).await;
+                actions = match answers {
+                    None => login.client.process(Event::DeadlineExceeded),
+                    Some(answers) => login.client.answer_prompts(answers),
+                };
+                continue;
             }
-            return Ok(Connected::Closed(closed));
-        }
-        if client.phase() == Phase::Connected {
-            if let Some(key) = host_key {
-                events.push(Action::VerifyHostKey { key });
-            }
-            return Ok(Connected::Authenticated { io, events });
-        }
-
-        if let Some(key) = host_key {
-            actions = match within(deadline, handler.check_host_key(&key)).await {
-                None => client.process(Event::DeadlineExceeded),
-                Some(true) => client.process(Event::HostKeyAccepted),
-                Some(false) => client.process(Event::HostKeyRejected),
-            };
-            continue;
-        }
-        if let Some(request) = questions {
-            actions = match within(deadline, handler.answer(&request)).await {
-                None => client.process(Event::DeadlineExceeded),
-                Some(answers) => client.answer_prompts(answers),
-            };
-            continue;
-        }
-        if client.phase() == Phase::Auth && !auth_started {
-            auth_started = true;
-            actions = client.auth_none();
-            continue;
-        }
-        let failure = match (keys.as_mut(), failure) {
-            (Some(queue), _) if key_refused => match queue.refused(client) {
+            (Attempt::KeyRefused { .. }, Some(queue)) => match queue.refused(login.client) {
                 Some(next) => {
                     actions = next;
                     continue;
                 }
-                None => Some((queue.methods.clone(), false)),
+                None => (queue.methods.clone(), false),
             },
-            (Some(queue), Some((methods, false))) if methods.iter().any(|m| m == PUBLICKEY) => {
+            (
+                Attempt::Failed {
+                    methods,
+                    partial_success: false,
+                },
+                Some(queue),
+            ) if methods.iter().any(|m| m == PUBLICKEY) => {
                 queue.methods = methods.clone();
-                match queue.offer(client, queue.current + 1) {
+                match queue.offer(login.client, queue.current + 1) {
                     Some(next) => {
                         actions = next;
                         continue;
                     }
-                    None => Some((methods, false)),
+                    None => (methods, false),
                 }
             }
-            (_, failure) => failure,
+            (
+                Attempt::Failed {
+                    methods,
+                    partial_success,
+                },
+                _,
+            ) => (methods, partial_success),
+            (Attempt::KeyRefused { methods }, None) => (methods, false),
         };
-        if failure.is_some() {
-            keys = None;
-        }
-        if let Some((allowed, partial_success)) = failure {
-            actions = match picker.next(allowed, partial_success) {
-                Some(AuthMethod::PublicKeys(list)) => {
-                    let mut queue = KeyQueue::new(list, picker.allowed.clone());
-                    let first = queue.offer(client, 0);
-                    keys = Some(queue);
-                    first.unwrap_or_default()
-                }
-                Some(AuthMethod::Password(password)) => client.auth_password(password.clone()),
-                Some(AuthMethod::KeyboardInteractive) => client.auth_keyboard_interactive(),
-                None => {
-                    exhausted = true;
-                    client.disconnect(
-                        DisconnectReason::NO_MORE_AUTH_METHODS_AVAILABLE,
-                        "no supported authentication methods remain",
-                    )
-                }
-            };
-            continue;
-        }
-
-        let read = within(deadline, io.read(&mut buf)).await;
-        actions = match read {
-            None => client.process(Event::DeadlineExceeded),
-            Some(n) => match n? {
-                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
-                n => client.process(Event::Received(&buf[..n])),
-            },
+        keys = None;
+        actions = match picker.next(allowed, partial_success) {
+            Some(AuthMethod::PublicKeys(list)) => {
+                let mut queue = KeyQueue::new(list, picker.allowed.clone());
+                let first = queue.offer(login.client, 0);
+                keys = Some(queue);
+                first.unwrap_or_default()
+            }
+            Some(AuthMethod::Password(password)) => login.client.auth_password(password.clone()),
+            Some(AuthMethod::KeyboardInteractive) => login.client.auth_keyboard_interactive(),
+            None => {
+                let goodbye = login.client.disconnect(
+                    DisconnectReason::NO_MORE_AUTH_METHODS_AVAILABLE,
+                    "no supported authentication methods remain",
+                );
+                let cut_short = login.deliver(goodbye).await?.cut_short;
+                return Ok(match login.closed {
+                    Some(closed) if cut_short => Connected::Closed(closed),
+                    _ => Connected::NoMethodLeft {
+                        tried: picker.tried,
+                        allowed: picker.allowed,
+                    },
+                });
+            }
         };
     }
 }
 
-/// `future`'s output, or `None` if `deadline` passed first.
-async fn within<F: Future>(deadline: Option<Instant>, future: F) -> Option<F::Output> {
-    match deadline {
-        Some(at) => timeout_at(at, future).await.ok(),
-        None => Some(future.await),
+struct Connecting<'a, H>(&'a mut H);
+
+impl<H: ClientHandler> LoginHandler for Connecting<'_, H> {
+    fn check_host_key(&mut self, key: &[u8]) -> impl Future<Output = bool> {
+        self.0.check_host_key(key)
+    }
+
+    fn banner(&mut self, message: &[u8]) {
+        self.0.banner(message)
     }
 }

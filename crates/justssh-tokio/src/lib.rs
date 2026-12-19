@@ -1,8 +1,10 @@
 //! Tokio adapter that drives the justssh sans-IO core over TCP.
 
 mod connect;
+mod login;
 
 pub use connect::{AuthMethod, ClientHandler, Connected, connect};
+pub use login::{Attempt, Login, LoginHandler, Opened};
 
 use std::future::{Future, poll_fn};
 use std::io;
@@ -20,7 +22,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 /// How long a connection may take to get past each phase, counted from the start of
-/// [`accept`] or [`connect`]. A deadline for a phase also bounds every phase before it.
+/// [`accept`], [`connect`] or [`Login::open`]. A deadline for a phase also bounds every phase
+/// before it.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub struct Deadlines {
