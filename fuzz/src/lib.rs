@@ -180,6 +180,7 @@ struct Expected {
     user: Option<Vec<u8>>,
     password: bool,
     keyboard_interactive: bool,
+    partial_success: bool,
 }
 
 impl Expected {
@@ -190,11 +191,15 @@ impl Expected {
     fn check(&self, actions: &[Action]) {
         for a in actions {
             let listed = match a {
+                Action::NoneRequest(_) => !self.partial_success,
                 Action::PasswordRequest(_) => self.password,
                 Action::KeyboardInteractiveRequest(_) => self.keyboard_interactive,
                 _ => true,
             };
-            assert!(listed, "a method left out of the list in force: {a:?}");
+            assert!(
+                listed,
+                "a method left out of the list in force, or a none after a partial success: {a:?}"
+            );
         }
     }
 }
@@ -235,10 +240,13 @@ fn consume(
             let list = AuthMethods::new()
                 .password(expected.password)
                 .keyboard_interactive(expected.keyboard_interactive);
-            (
-                Some(State::Auth),
-                server.process(Event::AuthRejectedWith(list)),
-            )
+            let verdict = if c / 32 % 2 == 1 {
+                expected.partial_success = true;
+                Event::AuthPartialSuccess(list)
+            } else {
+                Event::AuthRejectedWith(list)
+            };
+            (Some(State::Auth), server.process(verdict))
         }
         _ => (Some(State::Auth), server.process(Event::AuthRejected)),
     }
@@ -250,9 +258,9 @@ fn consume(
 /// that a server ignores a `USERAUTH_REQUEST` after authentication. A server in authentication
 /// offers password and keyboard-interactive, hands `none` requests over where the first byte
 /// says so, and what it asks the consumer is answered from the input; a request with another
-/// user name than the first must end the connection, and a method left out of the last list must
-/// not reach the consumer. Returns what the receiving side asked or reported along the way, its
-/// writes left out.
+/// user name than the first must end the connection, and a method left out of the last list, or a
+/// `none` after a partial success, must not reach the consumer. Returns what the receiving side
+/// asked or reported along the way, its writes left out.
 pub fn transport(data: &[u8]) -> Vec<Action> {
     let mut seen = Vec::new();
     let Some((&scenario, rest)) = data.split_first() else {
@@ -331,6 +339,7 @@ pub fn transport(data: &[u8]) -> Vec<Action> {
         user: None,
         password: true,
         keyboard_interactive: true,
+        partial_success: false,
     };
     let mut input = Input { rest, payloads: 0 };
     while let Some(payload) = input.payload() {

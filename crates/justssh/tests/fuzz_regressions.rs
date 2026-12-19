@@ -163,3 +163,19 @@ fn a_kept_list_keeps_a_method_from_the_consumer_until_another_list_brings_it_bac
         "{seen:?}"
     );
 }
+
+#[test]
+fn a_kept_partial_success_keeps_none_and_the_methods_left_out_from_the_consumer() {
+    let seen =
+        kept_transport("password-answered-with-partial-success-keeps-none-from-the-consumer");
+    assert!(
+        matches!(
+            seen.as_slice(),
+            [
+                Action::PasswordRequest(_),
+                Action::KeyboardInteractiveRequest(_),
+            ]
+        ),
+        "{seen:?}"
+    );
+}
