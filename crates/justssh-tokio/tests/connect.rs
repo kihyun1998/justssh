@@ -1,13 +1,21 @@
 //! `connect` against the justssh server, or one answering authentication raw
 //! (`justssh/test-support`), over a duplex pipe.
 
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
 use justssh::{
     Action, Client, ClientConfig, Closed, DisconnectReason, Error, Event, HostKey, InfoRequest,
     Phase, Server, ServerConfig, Zeroizing,
 };
-use justssh_tokio::{AuthMethod, ClientHandler, Connected, Deadlines};
+use justssh_tokio::{
+    Accepted, AuthMethod, AuthRequest, ClientHandler, Connected, Deadlines, Verdict,
+};
 use justssh_wire::{Message, UserauthFailure, UserauthSuccess, Writer, number};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 
 /// Accepts or refuses every host key, answers every question, and records what it was asked.
 struct Handler {
@@ -189,7 +197,7 @@ fn no_method_left(connected: Connected<DuplexStream>) -> (Vec<&'static str>, Vec
     }
 }
 
-fn connected_closed(connected: Connected<tokio::io::DuplexStream>) -> Closed {
+fn connected_closed<IO: std::fmt::Debug>(connected: Connected<IO>) -> Closed {
     match connected {
         Connected::Closed(c) => c,
         other => panic!("not closed: {other:?}"),
@@ -777,4 +785,312 @@ async fn against_raw_asked(
     };
     let asked = server.await.unwrap();
     (connected, asked)
+}
+
+#[tokio::test]
+async fn a_signed_key_refused_with_publickey_left_moves_to_the_next_key() {
+    let (first, second) = (ed25519_key(1), ed25519_key(2));
+    let (connected, asked) = against_raw_asked(
+        &[AuthMethod::PublicKeys(vec![first.clone(), second.clone()])],
+        vec![
+            vec![auth_failure(&["publickey"])],
+            vec![pk_ok("ssh-ed25519", &first.public_blob())],
+            vec![auth_failure(&["publickey"])],
+            vec![pk_ok("ssh-ed25519", &second.public_blob())],
+            vec![auth_success()],
+        ],
+    )
+    .await;
+    assert!(
+        matches!(connected, Connected::Authenticated { .. }),
+        "{connected:?}"
+    );
+    assert_eq!(
+        asked,
+        [
+            "none",
+            "publickey query ssh-ed25519",
+            "publickey signed ssh-ed25519",
+            "publickey query ssh-ed25519",
+            "publickey signed ssh-ed25519",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_methods_named_with_a_refused_query_do_not_decide_what_comes_next() {
+    let (connected, asked) = against_raw(
+        &[
+            AuthMethod::PublicKeys(vec![ed25519_key(1)]),
+            password(b"pw"),
+        ],
+        vec![
+            vec![auth_failure(&["publickey", "password"])],
+            vec![auth_failure(&["hostbased"])],
+            vec![auth_failure(&["password"])],
+        ],
+        Deadlines::new(),
+    )
+    .await;
+    assert_eq!(
+        no_method_left(connected),
+        (
+            vec!["none", "publickey", "password"],
+            vec!["password".to_owned()]
+        )
+    );
+    assert_eq!(asked, ["none", "publickey query ssh-ed25519", "password"]);
+}
+
+#[tokio::test]
+async fn a_key_answered_with_partial_success_leads_to_the_next_method() {
+    let key = ed25519_key(1);
+    let (connected, asked) = against_raw_asked(
+        &[
+            AuthMethod::PublicKeys(vec![key.clone(), ed25519_key(2)]),
+            password(b"pw"),
+        ],
+        vec![
+            vec![auth_failure(&["publickey"])],
+            vec![pk_ok("ssh-ed25519", &key.public_blob())],
+            vec![failure_with(&["password"], true)],
+            vec![auth_success()],
+        ],
+    )
+    .await;
+    assert!(
+        matches!(connected, Connected::Authenticated { .. }),
+        "{connected:?}"
+    );
+    assert_eq!(
+        asked,
+        [
+            "none",
+            "publickey query ssh-ed25519",
+            "publickey signed ssh-ed25519",
+            "password",
+        ]
+    );
+}
+
+struct Waiting {
+    delay: Duration,
+    banner_seen: Arc<AtomicBool>,
+}
+
+impl ClientHandler for Waiting {
+    async fn check_host_key(&mut self, _key: &[u8]) -> bool {
+        true
+    }
+
+    async fn answer(&mut self, request: &InfoRequest) -> Vec<Zeroizing<Vec<u8>>> {
+        tokio::time::sleep(self.delay).await;
+        request
+            .prompts()
+            .iter()
+            .map(|_| Zeroizing::new(b"answer".to_vec()))
+            .collect()
+    }
+
+    fn banner(&mut self, _message: &[u8]) {
+        self.banner_seen.store(true, Ordering::SeqCst);
+    }
+}
+
+async fn connect_waiting<IO: AsyncRead + AsyncWrite + Unpin>(
+    io: IO,
+    deadlines: Deadlines,
+    mut handler: Waiting,
+) -> std::io::Result<Connected<IO>> {
+    let mut client = Client::new(ClientConfig::builder(b"alice").build());
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        justssh_tokio::connect(
+            io,
+            &mut client,
+            &deadlines,
+            &[AuthMethod::KeyboardInteractive],
+            &mut handler,
+        ),
+    )
+    .await
+    .expect("connect is still waiting")
+}
+
+#[derive(Debug)]
+struct Gate {
+    io: DuplexStream,
+    shut: Arc<AtomicBool>,
+    held: Arc<Mutex<Vec<usize>>>,
+}
+
+impl AsyncRead for Gate {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Gate {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.shut.load(Ordering::SeqCst) {
+            self.held.lock().unwrap().push(buf.len());
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+#[tokio::test]
+async fn giving_up_ends_as_closed_when_the_disconnect_cannot_be_written_in_time() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let mut banner = Writer::new();
+    banner
+        .u8(number::USERAUTH_BANNER)
+        .string(b"hello")
+        .string(b"");
+    let replies = vec![vec![banner.into_bytes(), auth_failure(&["password"])]];
+    let server = tokio::spawn(raw_server(server_io, replies));
+    let shut = Arc::new(AtomicBool::new(false));
+    let connected = connect_waiting(
+        Gate {
+            io: client_io,
+            shut: shut.clone(),
+            held: Arc::default(),
+        },
+        Deadlines::new().phase(Phase::Auth, Duration::from_secs(1)),
+        Waiting {
+            delay: Duration::ZERO,
+            banner_seen: shut,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        connected_closed(connected),
+        Closed::Requested {
+            reason: DisconnectReason::NO_MORE_AUTH_METHODS_AVAILABLE,
+            phase: Phase::Auth,
+        }
+    );
+    assert_eq!(server.await.unwrap(), ["none"]);
+}
+
+#[tokio::test]
+async fn a_deadline_cutting_a_write_ends_connect_without_writing_again() {
+    let (_server_io, client_io) = tokio::io::duplex(1 << 16);
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let connected = connect_waiting(
+        Gate {
+            io: client_io,
+            shut: Arc::new(AtomicBool::new(true)),
+            held: held.clone(),
+        },
+        Deadlines::new().phase(Phase::Auth, Duration::from_millis(200)),
+        Waiting {
+            delay: Duration::ZERO,
+            banner_seen: Arc::default(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        connected_closed(connected),
+        Closed::Local {
+            reason: DisconnectReason::BY_APPLICATION,
+            error: Error::DeadlineExceeded,
+            phase: Phase::Handshake,
+        }
+    );
+    let held = held.lock().unwrap().clone();
+    assert!(!held.is_empty(), "nothing was written");
+    assert!(held.iter().all(|&n| n == held[0]), "{held:?}");
+}
+
+fn serve_asking(io: DuplexStream, patience: Duration) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let config = ServerConfig::builder(HostKey::ed25519_from_seed(Zeroizing::new([7; 32])))
+            .password(false)
+            .keyboard_interactive(true)
+            .build();
+        let mut server = Server::new(config);
+        let accepted =
+            justssh_tokio::accept(io, &mut server, &Deadlines::new(), |request| async move {
+                let AuthRequest::KeyboardInteractive(_, mut challenge) = request else {
+                    panic!("{request:?}");
+                };
+                let round = InfoRequest::new(Vec::new(), Vec::new(), Vec::new());
+                let answered = tokio::time::timeout(patience, challenge.ask(round)).await;
+                assert!(answered.is_err(), "{answered:?}");
+                Verdict::<()>::Refuse {
+                    reason: DisconnectReason::BY_APPLICATION,
+                    description: "too slow".to_owned(),
+                }
+            })
+            .await;
+        assert!(
+            matches!(accepted, Ok(Accepted::Closed(Closed::Requested { .. }))),
+            "{accepted:?}"
+        );
+    })
+}
+
+#[tokio::test]
+async fn a_deadline_passing_while_the_handler_answers_ends_connect() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let server = serve_asking(server_io, Duration::from_secs(60));
+    let connected = connect_waiting(
+        client_io,
+        Deadlines::new().phase(Phase::Auth, Duration::from_secs(1)),
+        Waiting {
+            delay: Duration::from_secs(60),
+            banner_seen: Arc::default(),
+        },
+    )
+    .await
+    .unwrap();
+    server.abort();
+    assert_eq!(
+        connected_closed(connected),
+        Closed::Local {
+            reason: DisconnectReason::BY_APPLICATION,
+            error: Error::DeadlineExceeded,
+            phase: Phase::Auth,
+        }
+    );
+}
+
+#[tokio::test]
+async fn answers_for_a_server_that_hung_up_meanwhile_are_an_io_error() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let server = serve_asking(server_io, Duration::from_millis(50));
+    let connected = connect_waiting(
+        client_io,
+        Deadlines::new(),
+        Waiting {
+            delay: Duration::from_millis(500),
+            banner_seen: Arc::default(),
+        },
+    )
+    .await;
+    server.await.unwrap();
+    assert_eq!(
+        connected.unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
 }

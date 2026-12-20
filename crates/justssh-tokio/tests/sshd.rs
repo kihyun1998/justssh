@@ -1,10 +1,12 @@
-//! `connect` against the real OpenSSH servers CI starts (`.github/workflows/test.yml`), each named
-//! in a `JUSTSSH_SSHD_*_ADDR` variable, with the account in `JUSTSSH_SSHD_USER` and
+//! `connect` and `Login` against the real OpenSSH servers CI starts (`.github/workflows/test.yml`),
+//! each named in a `JUSTSSH_SSHD_*_ADDR` variable, with the account in `JUSTSSH_SSHD_USER` and
 //! `JUSTSSH_SSHD_SECRET`. Without them each test is skipped, unless `JUSTSSH_REQUIRE_SSHD` is set.
 
 use justssh::requests::{self, ExitStatus, PtyReq};
 use justssh::{Action, Client, ClientConfig, InfoRequest, Phase, Zeroizing};
-use justssh_tokio::{AuthMethod, ClientHandler, Connected, Deadlines, Session};
+use justssh_tokio::{
+    Attempt, AuthMethod, ClientHandler, Connected, Deadlines, Login, LoginHandler, Opened, Session,
+};
 use tokio::net::TcpStream;
 
 /// The address in `var`, and the account, or `None` to skip.
@@ -414,6 +416,46 @@ async fn a_long_exec_lives_through_the_keepalives_sshd_sends_on_its_channel() {
     let run = exec(&mut session, "sleep 4; echo done").await;
     assert_eq!((run.stdout.as_slice(), run.status), (&b"done\n"[..], 0));
     assert!(run.keepalives >= 3, "{} keepalives in 4 s", run.keepalives);
+}
+
+struct AnyHostKey;
+
+impl LoginHandler for AnyHostKey {
+    async fn check_host_key(&mut self, _key: &[u8]) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn sshd_takes_the_right_password_after_a_wrong_one_on_the_same_connection() {
+    let Some((addr, user, password)) = target("JUSTSSH_SSHD_PASSWORD_ADDR") else {
+        return;
+    };
+    let io = TcpStream::connect(&addr).await.unwrap();
+    let mut client = Client::new(ClientConfig::builder(&user).build());
+    let opened = Login::open(io, &mut client, &Deadlines::new(), AnyHostKey)
+        .await
+        .unwrap();
+    let Opened::Ready(mut login) = opened else {
+        panic!("not opened");
+    };
+    let mut wrong = password.clone();
+    wrong.push(b'x');
+    match login.password(Zeroizing::new(wrong)).await.unwrap() {
+        Attempt::Failed {
+            methods,
+            partial_success: false,
+        } => assert_eq!(methods, ["password"]),
+        other => panic!("not refused: {other:?}"),
+    }
+    assert_eq!(
+        login.password(Zeroizing::new(password)).await.unwrap(),
+        Attempt::Authenticated
+    );
+    let (io, events) = login.finish();
+    let mut session = Session::new(io, client, events);
+    let run = exec(&mut session, "echo in").await;
+    assert_eq!((run.stdout.as_slice(), run.status), (&b"in\n"[..], 0));
 }
 
 #[path = "../../justssh/tests/common/test_keys.rs"]

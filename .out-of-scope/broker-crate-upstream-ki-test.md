@@ -23,20 +23,12 @@ The behaviour is already proven one layer down, against the real thing:
 - `crates/justssh-tokio/tests/sshd.rs` logs in to a **real PAM-only sshd** using
   the broker's exact methods (password, then keyboard-interactive).
 
-A broker-crate test would be a duplicate guard, and it cannot be built cheaply.
-The fake upstream in `tests/relay.rs` is a justssh `Server`, and justssh's
-keyboard-interactive is **client-side only** by design: `transport/allowed.rs`
-accepts `USERAUTH_INFO_REQUEST` only for `Role::Client`, and the server-side
-`accept` surfaces only a `PasswordRequest`. A justssh server cannot send the
-INFO_REQUEST a PAM-only upstream sends.
-
-So a broker-crate behavioural test would need one of:
-
-- **server-side keyboard-interactive in justssh** — a library feature nothing
-  needs, since the broker is a password server to its downstream and a client to
-  its upstream; it never has to *be* a KI server; or
-- **a real PAM-only sshd harness in the broker crate** — the container setup
-  `justssh-tokio` already carries, duplicated into a second crate for one test.
+A broker-crate test would be a duplicate guard. When this was decided it could
+not be built cheaply either, since a justssh `Server` could not ask
+keyboard-interactive questions. Since #111 it can, so the fake upstream in
+`tests/relay.rs` could play a PAM-only server. That changes the cost, not the
+reason: such a test would show again, against a fake, what the two above show,
+one of them against a real sshd.
 
 A cheaper shape-level guard (asserting the methods vector lists
 `KeyboardInteractive`) only checks that the code lists what the code lists; it

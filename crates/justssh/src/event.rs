@@ -120,7 +120,9 @@ pub enum Action {
     /// unfiltered.
     AuthBanner { message: Vec<u8> },
     /// The last authentication attempt did not complete authentication; `methods` may continue.
-    /// With `partial_success` it succeeded, but more is required.
+    /// With `partial_success` it succeeded, but more is required. A server that asks for a new
+    /// password instead names no methods: `methods` are then those it last named, none if it has
+    /// named none.
     AuthFailure {
         methods: Vec<String>,
         partial_success: bool,
