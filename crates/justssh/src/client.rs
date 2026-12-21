@@ -111,6 +111,8 @@ impl Client {
 
     /// Answers the questions of the last [`Action::KeyboardInteractive`], one answer for each, in
     /// order. A different number of answers, or answers nobody asked for, end the connection.
+    /// Another attempt made while the questions are unanswered ends the connection too: answer
+    /// them first, with empty answers to give them up, and wait for the server's verdict.
     pub fn answer_prompts(&mut self, answers: Vec<Zeroizing<Vec<u8>>>) -> Vec<Action> {
         self.transport.answer_prompts(&answers)
     }

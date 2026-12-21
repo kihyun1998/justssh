@@ -105,6 +105,7 @@ pub struct Login<'a, IO, H> {
     buf: Vec<u8>,
     events: Vec<Action>,
     pub(crate) closed: Option<Closed>,
+    owed: Option<usize>,
 }
 
 impl<'a, IO, H> Login<'a, IO, H>
@@ -131,6 +132,7 @@ where
             buf: vec![0u8; 32 * 1024],
             events: Vec::new(),
             closed: None,
+            owed: None,
         };
         let mut actions = login.client.process(Event::Connected);
         loop {
@@ -185,8 +187,14 @@ where
 
     /// Answers the last [`Attempt::Questions`], one answer for each question in order; there may
     /// be none. The server may ask again, any number of times. A different number of answers, or
-    /// answers nobody asked for, end the connection, as does another attempt made in their place.
+    /// answers nobody asked for, end the connection.
+    ///
+    /// Another attempt made in place of the answers first settles the questions: it answers each
+    /// round with empty answers, as many times as the server asks, and reads the verdict, which
+    /// the server counts as a failed attempt. On a failure the attempt is sent and its own answer
+    /// returned; on success it returns [`Attempt::Authenticated`] and the attempt is not sent.
     pub async fn answer(&mut self, answers: Vec<Zeroizing<Vec<u8>>>) -> io::Result<Attempt> {
+        self.owed = None;
         self.attempt(|client| client.answer_prompts(answers)).await
     }
 
@@ -227,17 +235,36 @@ where
         request: impl FnOnce(&mut Client) -> Vec<Action>,
     ) -> io::Result<Attempt> {
         if let Some(arrived) = self.read_without_waiting()?
-            && let Some(settled) = self.settle(arrived).await?
+            && let Some(answer) = self.deliver_until_answer(arrived).await?
         {
-            return Ok(settled);
+            return Ok(answer);
         }
-        let overdue = self.deadline.is_some_and(|at| at <= Instant::now());
-        let actions = if overdue {
+        if let Some(verdict) = self.settle_owed_rounds().await? {
+            return Ok(verdict);
+        }
+        let actions = self.unless_overdue(request);
+        self.run(actions).await
+    }
+
+    async fn settle_owed_rounds(&mut self) -> io::Result<Option<Attempt>> {
+        while let Some(questions) = self.owed {
+            let empty = vec![Zeroizing::new(Vec::new()); questions];
+            let actions = self.unless_overdue(|client| client.answer_prompts(empty));
+            match self.run(actions).await? {
+                Attempt::Questions(_) => {}
+                Attempt::Failed { .. } => return Ok(None),
+                verdict => return Ok(Some(verdict)),
+            }
+        }
+        Ok(None)
+    }
+
+    fn unless_overdue(&mut self, request: impl FnOnce(&mut Client) -> Vec<Action>) -> Vec<Action> {
+        if self.deadline.is_some_and(|at| at <= Instant::now()) {
             self.deadline_passed()
         } else {
             request(self.client)
-        };
-        self.run(actions).await
+        }
     }
 
     fn read_without_waiting(&mut self) -> io::Result<Option<Vec<Action>>> {
@@ -266,14 +293,17 @@ where
 
     async fn run(&mut self, mut actions: Vec<Action>) -> io::Result<Attempt> {
         loop {
-            if let Some(answer) = self.settle(actions).await? {
+            if let Some(answer) = self.deliver_until_answer(actions).await? {
                 return Ok(answer);
             }
             actions = self.read().await?;
         }
     }
 
-    async fn settle(&mut self, mut actions: Vec<Action>) -> io::Result<Option<Attempt>> {
+    async fn deliver_until_answer(
+        &mut self,
+        mut actions: Vec<Action>,
+    ) -> io::Result<Option<Attempt>> {
         loop {
             let sorted = self.deliver(actions).await?;
             if let Some(closed) = &self.closed {
@@ -287,7 +317,14 @@ where
             }
             actions = match (sorted.host_key, sorted.answer) {
                 (Some(key), _) => self.judge(&key).await,
-                (None, answer) => return Ok(answer),
+                (None, None) => return Ok(None),
+                (None, Some(answer)) => {
+                    self.owed = match &answer {
+                        Attempt::Questions(request) => Some(request.prompts().len()),
+                        _ => None,
+                    };
+                    return Ok(Some(answer));
+                }
             };
         }
     }

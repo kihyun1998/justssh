@@ -1180,3 +1180,255 @@ async fn a_deadline_passing_while_the_host_key_is_judged_tells_the_server_its_te
         told_the_deadline(Phase::Handshake)
     );
 }
+
+type Log = Arc<Mutex<Vec<String>>>;
+
+const PASSWORD: &str = "pw";
+const WRONG: &str = "wrong";
+const CODE: &str = "Code: ";
+
+fn tried(password: &str) -> String {
+    format!("password {password}")
+}
+
+fn answered(answers: &[String]) -> String {
+    format!("answers {answers:?}")
+}
+
+fn answered_empty() -> String {
+    answered(&vec![String::new(); round(CODE).prompts().len()])
+}
+
+fn settling_server(
+    io: DuplexStream,
+    config: ServerConfig,
+    rounds: usize,
+    accept_empty: bool,
+) -> (Served, Log) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let server = serve(io, config, move |request| {
+        let log = log.clone();
+        async move {
+            let note = |line: String| log.lock().unwrap().push(line);
+            match request {
+                AuthRequest::Password(request) => {
+                    let password = String::from_utf8(request.password().to_vec()).unwrap();
+                    note(tried(&password));
+                    if password == PASSWORD {
+                        Verdict::Accept(())
+                    } else {
+                        Verdict::Reject
+                    }
+                }
+                AuthRequest::None(_) => {
+                    note("none".to_owned());
+                    Verdict::Reject
+                }
+                AuthRequest::KeyboardInteractive(_, mut challenge) => {
+                    note("keyboard-interactive".to_owned());
+                    for _ in 0..rounds {
+                        let Some(answers) = challenge.ask(round(CODE)).await else {
+                            return Verdict::Reject;
+                        };
+                        let answers: Vec<String> = answers
+                            .answers()
+                            .iter()
+                            .map(|a| String::from_utf8(a.to_vec()).unwrap())
+                            .collect();
+                        note(answered(&answers));
+                    }
+                    if accept_empty {
+                        Verdict::Accept(())
+                    } else {
+                        Verdict::Reject
+                    }
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    });
+    (server, seen)
+}
+
+fn asking_and_passwords() -> ServerConfigBuilder {
+    server_config().keyboard_interactive(true)
+}
+
+async fn left_unanswered(client: &mut Client, io: DuplexStream) -> Login<'_, DuplexStream, Seen> {
+    let mut login = open(io, client).await;
+    assert_eq!(
+        soon(login.keyboard_interactive()).await.unwrap(),
+        Attempt::Questions(round(CODE))
+    );
+    login
+}
+
+fn after_settling(then: &[&str]) -> Vec<String> {
+    let empty = answered_empty();
+    names(&[&["keyboard-interactive", empty.as_str()], then].concat())
+}
+
+async fn served_authenticated(server: Served) {
+    let (accepted, _) = soon(server).await.unwrap();
+    assert!(
+        matches!(accepted, Accepted::Authenticated { .. }),
+        "{accepted:?}"
+    );
+}
+
+fn too_many_failures() -> Attempt {
+    Attempt::Closed(Closed::Peer {
+        reason: DisconnectReason::PROTOCOL_ERROR,
+        description: "too many authentication failures".to_owned(),
+        phase: Phase::Auth,
+    })
+}
+
+#[tokio::test]
+async fn a_password_in_place_of_the_answers_settles_them_empty_and_then_authenticates() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let (server, seen) = settling_server(server_io, asking_and_passwords().build(), 1, false);
+    let mut client = client();
+    let mut login = left_unanswered(&mut client, client_io).await;
+    assert_eq!(
+        soon(login.password(secret(PASSWORD))).await.unwrap(),
+        Attempt::Authenticated
+    );
+    served_authenticated(server).await;
+    assert_eq!(*seen.lock().unwrap(), after_settling(&[&tried(PASSWORD)]));
+}
+
+#[tokio::test]
+async fn a_wrong_password_in_place_of_the_answers_returns_its_own_failure() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let (server, seen) = settling_server(server_io, asking_and_passwords().build(), 1, false);
+    let mut client = client();
+    let mut login = left_unanswered(&mut client, client_io).await;
+    assert_eq!(
+        soon(login.password(secret(WRONG))).await.unwrap(),
+        failed(&["password", "keyboard-interactive"], false)
+    );
+    assert_eq!(*seen.lock().unwrap(), after_settling(&[&tried(WRONG)]));
+    assert_eq!(
+        soon(login.password(secret(PASSWORD))).await.unwrap(),
+        Attempt::Authenticated
+    );
+    served_authenticated(server).await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        after_settling(&[&tried(WRONG), &tried(PASSWORD)])
+    );
+}
+
+#[tokio::test]
+async fn every_round_the_server_asks_while_settling_is_answered_empty() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let (server, seen) = settling_server(server_io, asking_and_passwords().build(), 3, false);
+    let mut client = client();
+    let mut login = left_unanswered(&mut client, client_io).await;
+    assert_eq!(
+        soon(login.password(secret(PASSWORD))).await.unwrap(),
+        Attempt::Authenticated
+    );
+    served_authenticated(server).await;
+    let empty = answered_empty();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        after_settling(&[&empty, &empty, &tried(PASSWORD)])
+    );
+}
+
+#[tokio::test]
+async fn empty_answers_the_server_accepts_authenticate_without_the_new_request() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let (server, seen) = settling_server(server_io, asking_and_passwords().build(), 1, true);
+    let mut client = client();
+    let mut login = left_unanswered(&mut client, client_io).await;
+    assert_eq!(
+        soon(login.password(secret(PASSWORD))).await.unwrap(),
+        Attempt::Authenticated
+    );
+    served_authenticated(server).await;
+    assert_eq!(*seen.lock().unwrap(), after_settling(&[]));
+}
+
+#[tokio::test]
+async fn none_in_place_of_the_answers_is_sent_after_settling() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let config = asking_and_passwords().none_requests(true).build();
+    let (_server, seen) = settling_server(server_io, config, 1, false);
+    let mut client = client();
+    let mut login = left_unanswered(&mut client, client_io).await;
+    assert_eq!(
+        soon(login.none()).await.unwrap(),
+        failed(&["password", "keyboard-interactive"], false)
+    );
+    assert_eq!(*seen.lock().unwrap(), after_settling(&["none"]));
+}
+
+#[tokio::test]
+async fn a_public_key_in_place_of_the_answers_is_offered_after_settling() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let (_server, seen) = settling_server(server_io, asking_and_passwords().build(), 1, false);
+    let mut client = client();
+    let mut login = left_unanswered(&mut client, client_io).await;
+    assert_eq!(
+        soon(login.publickey(&rsa_key())).await.unwrap(),
+        Attempt::KeyRefused {
+            methods: names(&["password", "keyboard-interactive"])
+        }
+    );
+    assert_eq!(*seen.lock().unwrap(), after_settling(&[]));
+}
+
+#[tokio::test]
+async fn keyboard_interactive_in_place_of_the_answers_asks_anew_after_settling() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let (_server, seen) = settling_server(server_io, asking_and_passwords().build(), 1, false);
+    let mut client = client();
+    let mut login = left_unanswered(&mut client, client_io).await;
+    assert_eq!(
+        soon(login.keyboard_interactive()).await.unwrap(),
+        Attempt::Questions(round(CODE))
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        after_settling(&["keyboard-interactive"])
+    );
+}
+
+#[tokio::test]
+async fn the_settled_round_counts_as_a_failure_against_the_servers_limit() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let config = asking_and_passwords()
+        .max_auth_tries(NonZeroU32::new(2).unwrap())
+        .build();
+    let (server, seen) = settling_server(server_io, config, 1, false);
+    let mut client = client();
+    let mut login = left_unanswered(&mut client, client_io).await;
+    assert_eq!(
+        soon(login.password(secret(WRONG))).await.unwrap(),
+        too_many_failures()
+    );
+    soon(server).await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), after_settling(&[&tried(WRONG)]));
+}
+
+#[tokio::test]
+async fn answers_of_the_wrong_number_still_end_the_connection_unsettled() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let (server, seen) = settling_server(server_io, asking_and_passwords().build(), 1, false);
+    let mut client = client();
+    let mut login = left_unanswered(&mut client, client_io).await;
+    assert_eq!(
+        soon(login.answer(Vec::new())).await.unwrap(),
+        Attempt::Closed(Closed::Local {
+            reason: DisconnectReason::PROTOCOL_ERROR,
+            error: Error::UnexpectedEvent,
+            phase: Phase::Auth,
+        })
+    );
+    soon(server).await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["keyboard-interactive"]);
+}
