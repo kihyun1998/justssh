@@ -5,3 +5,4 @@ The refactoring standard: one line per choice, its reason and the issue it came 
 - Duplication a change reveals but did not introduce is left to its own issue, not fixed in that change (#111).
 - Steps a change copies within one test file are moved into a helper in that file: no other file is tied to it (#121).
 - A function that changes state is not named as a query (`is_...`): a reader would take the call for a check (#123).
+- A platform `cfg` gate goes on the items that must leave that platform, not on an import other code would share: a gated import breaks a later test on that platform only, where CI does not run (#131).
