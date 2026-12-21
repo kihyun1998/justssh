@@ -12,7 +12,6 @@ use justssh_tokio::{
 };
 use justssh_wire::{Message, UserauthFailure, UserauthSuccess, Writer, number};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, Join};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 struct Seen {
@@ -285,8 +284,9 @@ async fn a_disconnect_sent_between_two_calls_is_returned_by_the_next() {
     );
 }
 
+#[cfg(not(windows))]
 async fn answer_after_a_reset_met_a_blocked_thread() -> Attempt {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let listener = listener.into_std().unwrap();
     let server = std::thread::spawn(move || {
@@ -295,7 +295,7 @@ async fn answer_after_a_reset_met_a_blocked_thread() -> Attempt {
             .build()
             .unwrap();
         runtime.block_on(async move {
-            let listener = TcpListener::from_std(listener).unwrap();
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
             let (io, _) = listener.accept().await.unwrap();
             io.set_zero_linger().unwrap();
             let mut server = Server::new(asking_only());
@@ -304,7 +304,7 @@ async fn answer_after_a_reset_met_a_blocked_thread() -> Attempt {
                 .unwrap();
         });
     });
-    let io = TcpStream::connect(addr).await.unwrap();
+    let io = tokio::net::TcpStream::connect(addr).await.unwrap();
     let mut client = client();
     let mut login = open(io, &mut client).await;
     assert_eq!(
@@ -316,6 +316,7 @@ async fn answer_after_a_reset_met_a_blocked_thread() -> Attempt {
     soon(login.answer(vec![secret("123456")])).await.unwrap()
 }
 
+#[cfg(not(windows))]
 #[tokio::test]
 async fn a_disconnect_before_a_reset_survives_a_caller_that_blocked_its_thread() {
     assert_eq!(
@@ -324,6 +325,7 @@ async fn a_disconnect_before_a_reset_survives_a_caller_that_blocked_its_thread()
     );
 }
 
+#[cfg(not(windows))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_disconnect_before_a_reset_survives_a_blocked_worker_thread() {
     let caller = tokio::spawn(answer_after_a_reset_met_a_blocked_thread());
