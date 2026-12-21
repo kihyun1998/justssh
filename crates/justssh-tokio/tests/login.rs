@@ -246,25 +246,116 @@ fn asking_only() -> ServerConfig {
         .build()
 }
 
-async fn refuse_the_slow(request: AuthRequest) -> Verdict<()> {
+const TOO_SLOW: &str = "too slow";
+
+async fn decide_before_the_answers(request: AuthRequest, verdict: Verdict<()>) -> Verdict<()> {
     let AuthRequest::KeyboardInteractive(_, mut challenge) = request else {
         panic!("{request:?}");
     };
     let patience = Duration::from_millis(50);
     let answers = tokio::time::timeout(patience, challenge.ask(round("Code: "))).await;
     assert!(answers.is_err(), "{answers:?}");
-    Verdict::Refuse {
+    verdict
+}
+
+async fn refuse_the_slow(request: AuthRequest) -> Verdict<()> {
+    let refused = Verdict::Refuse {
         reason: DisconnectReason::BY_APPLICATION,
-        description: "too slow".to_owned(),
-    }
+        description: TOO_SLOW.to_owned(),
+    };
+    decide_before_the_answers(request, refused).await
 }
 
 fn refused_as_slow() -> Attempt {
     Attempt::Closed(Closed::Peer {
         reason: DisconnectReason::BY_APPLICATION,
-        description: "too slow".to_owned(),
+        description: TOO_SLOW.to_owned(),
         phase: Phase::Auth,
     })
+}
+
+#[tokio::test]
+async fn an_acceptance_that_arrived_before_the_answers_is_returned_by_the_answer_call() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let server = serve(server_io, asking_only(), |request| {
+        decide_before_the_answers(request, Verdict::Accept(()))
+    });
+    let mut client = client();
+    let mut login = open(client_io, &mut client).await;
+    assert_eq!(
+        soon(login.keyboard_interactive()).await.unwrap(),
+        Attempt::Questions(round("Code: "))
+    );
+    let (accepted, _) = soon(server).await.unwrap();
+    assert!(
+        matches!(accepted, Accepted::Authenticated { .. }),
+        "{accepted:?}"
+    );
+    assert_eq!(
+        soon(login.answer(vec![secret("123456")])).await.unwrap(),
+        Attempt::Authenticated
+    );
+}
+
+#[tokio::test]
+async fn a_failure_that_arrived_before_the_answers_is_returned_without_sending_them() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let server = serve(server_io, asking_only(), |request| {
+        decide_before_the_answers(request, Verdict::Reject)
+    });
+    let mut client = client();
+    let mut login = open(client_io, &mut client).await;
+    assert_eq!(
+        soon(login.keyboard_interactive()).await.unwrap(),
+        Attempt::Questions(round("Code: "))
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        soon(login.answer(vec![secret("123456")])).await.unwrap(),
+        failed(&["keyboard-interactive"], false)
+    );
+    assert_eq!(
+        soon(login.keyboard_interactive()).await.unwrap(),
+        Attempt::Questions(round("Code: "))
+    );
+    drop(server);
+}
+
+#[tokio::test]
+async fn a_failure_that_arrived_before_a_password_is_returned_without_sending_it() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let log = shown.clone();
+    let config = server_config().keyboard_interactive(true).build();
+    let server = serve(server_io, config, move |request| {
+        let judged: std::pin::Pin<Box<dyn Future<Output = Verdict<()>> + Send>> = match request {
+            AuthRequest::Password(request) => {
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8(request.password().to_vec()).unwrap());
+                Box::pin(async { Verdict::Accept(()) })
+            }
+            request => Box::pin(decide_before_the_answers(request, Verdict::Reject)),
+        };
+        judged
+    });
+    let mut client = client();
+    let mut login = open(client_io, &mut client).await;
+    assert_eq!(
+        soon(login.keyboard_interactive()).await.unwrap(),
+        Attempt::Questions(round("Code: "))
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        soon(login.password(secret("pw"))).await.unwrap(),
+        failed(&["password", "keyboard-interactive"], false)
+    );
+    assert_eq!(
+        soon(login.password(secret("pw"))).await.unwrap(),
+        Attempt::Authenticated
+    );
+    assert_eq!(*shown.lock().unwrap(), ["pw"]);
+    drop(server);
 }
 
 #[tokio::test]
@@ -278,6 +369,93 @@ async fn a_disconnect_sent_between_two_calls_is_returned_by_the_next() {
         Attempt::Questions(round("Code: "))
     );
     drop(soon(server).await.unwrap());
+    assert_eq!(
+        soon(login.answer(vec![secret("123456")])).await.unwrap(),
+        refused_as_slow()
+    );
+}
+
+async fn a_disconnect_between_two_calls_ends_the_next_unsent(
+    deadlines: &Deadlines,
+    pause: Duration,
+) {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(raw_server(
+        server_io,
+        vec![vec![auth_failure(&["password"])]],
+    ));
+    let mut client = client();
+    let mut login = open_with(client_io, &mut client, deadlines, Seen::accepting()).await;
+    assert_eq!(
+        soon(login.none()).await.unwrap(),
+        failed(&["password"], false)
+    );
+    let (mut io, _, mut server) = soon(server).await.unwrap();
+    for action in server.disconnect(DisconnectReason::BY_APPLICATION, TOO_SLOW) {
+        if let Action::Write(bytes) = action {
+            io.write_all(&bytes).await.unwrap();
+        }
+    }
+    tokio::time::sleep(pause).await;
+    assert_eq!(
+        soon(login.password(secret("pw"))).await.unwrap(),
+        refused_as_slow()
+    );
+    let mut buf = [0u8; 1024];
+    let read = tokio::time::timeout(Duration::from_millis(200), io.read(&mut buf)).await;
+    assert!(read.is_err(), "the server read {read:?}");
+}
+
+#[tokio::test]
+async fn a_disconnect_that_arrived_between_two_calls_ends_the_next_before_its_attempt() {
+    a_disconnect_between_two_calls_ends_the_next_unsent(&Deadlines::new(), Duration::ZERO).await;
+}
+
+#[tokio::test]
+async fn a_disconnect_that_arrived_wins_over_a_deadline_that_passed_since() {
+    let limit = Duration::from_secs(1);
+    let deadlines = Deadlines::new().phase(Phase::Auth, limit);
+    a_disconnect_between_two_calls_ends_the_next_unsent(&deadlines, limit).await;
+}
+
+#[tokio::test]
+async fn an_end_without_a_disconnect_between_two_calls_is_the_next_calls_error() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(raw_server(
+        server_io,
+        vec![vec![auth_failure(&["password"])]],
+    ));
+    let mut client = client();
+    let mut login = open(client_io, &mut client).await;
+    assert_eq!(
+        soon(login.none()).await.unwrap(),
+        failed(&["password"], false)
+    );
+    drop(soon(server).await.unwrap());
+    let error = soon(login.password(secret("pw"))).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+#[tokio::test]
+async fn a_disconnect_before_an_ordinary_close_is_returned_by_the_next_call() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (io, _) = listener.accept().await.unwrap();
+        let mut server = Server::new(asking_only());
+        justssh_tokio::accept(io, &mut server, &Deadlines::new(), refuse_the_slow)
+            .await
+            .unwrap();
+    });
+    let io = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut client = client();
+    let mut login = open(io, &mut client).await;
+    assert_eq!(
+        soon(login.keyboard_interactive()).await.unwrap(),
+        Attempt::Questions(round("Code: "))
+    );
+    soon(server).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         soon(login.answer(vec![secret("123456")])).await.unwrap(),
         refused_as_slow()

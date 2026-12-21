@@ -1,11 +1,13 @@
 use std::future::Future;
 use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use justssh::{
     Action, Client, Closed, DisconnectReason, Event, InfoRequest, Phase, PrivateKey, Zeroizing,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, timeout_at};
 
 use crate::{Deadlines, write};
@@ -82,9 +84,11 @@ pub(crate) struct Sorted {
 /// that choice itself, from methods given up front.
 ///
 /// The login sets no limit on attempts and tries a method the server did not name if told to;
-/// the server's own limit ends the connection. Nothing is read between calls: what the server
-/// does then, a disconnect included, is seen by the next call. The [`Deadlines`] run on between
-/// calls, and the call after one has passed ends the connection instead of sending its attempt.
+/// the server's own limit ends the connection. Nothing is read between calls: each call first
+/// takes in, without waiting, what the server sent since the last, and a disconnect or an answer
+/// to the attempt still pending found there is returned instead of sending the attempt. The
+/// [`Deadlines`] run on between calls, and the call after one has passed ends the connection
+/// instead of sending its attempt.
 ///
 /// An I/O error, or the peer closing the stream without `SSH_MSG_DISCONNECT`, is returned as
 /// `Err`. An attempt that meets an I/O error first reads, for at most a second, what the server
@@ -209,19 +213,42 @@ where
         &mut self,
         request: impl FnOnce(&mut Client) -> Vec<Action>,
     ) -> io::Result<Attempt> {
-        let overdue = self.deadline.is_some_and(|at| at <= Instant::now());
-        let actions = if overdue {
-            self.deadline_passed()
-        } else {
-            request(self.client)
-        };
-        match self.run(actions).await {
+        match self.send(request).await {
             Err(error) => {
                 self.take_in_what_arrived().await;
                 self.closed.clone().map(Attempt::Closed).ok_or(error)
             }
             answered => answered,
         }
+    }
+
+    async fn send(
+        &mut self,
+        request: impl FnOnce(&mut Client) -> Vec<Action>,
+    ) -> io::Result<Attempt> {
+        if let Some(arrived) = self.read_without_waiting()?
+            && let Some(settled) = self.settle(arrived).await?
+        {
+            return Ok(settled);
+        }
+        let overdue = self.deadline.is_some_and(|at| at <= Instant::now());
+        let actions = if overdue {
+            self.deadline_passed()
+        } else {
+            request(self.client)
+        };
+        self.run(actions).await
+    }
+
+    fn read_without_waiting(&mut self) -> io::Result<Option<Vec<Action>>> {
+        let mut read = ReadBuf::new(&mut self.buf);
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(result) = Pin::new(&mut self.io).poll_read(&mut cx, &mut read) else {
+            return Ok(None);
+        };
+        result?;
+        let n = read.filled().len();
+        self.received(n).map(Some)
     }
 
     async fn take_in_what_arrived(&mut self) {
@@ -239,20 +266,28 @@ where
 
     pub(crate) async fn run(&mut self, mut actions: Vec<Action>) -> io::Result<Attempt> {
         loop {
+            if let Some(answer) = self.settle(actions).await? {
+                return Ok(answer);
+            }
+            actions = self.read().await?;
+        }
+    }
+
+    async fn settle(&mut self, mut actions: Vec<Action>) -> io::Result<Option<Attempt>> {
+        loop {
             let sorted = self.deliver(actions).await?;
             if let Some(closed) = &self.closed {
-                return Ok(Attempt::Closed(closed.clone()));
+                return Ok(Some(Attempt::Closed(closed.clone())));
             }
             if self.client.phase() == Phase::Connected {
                 if let Some(key) = sorted.host_key {
                     self.events.push(Action::VerifyHostKey { key });
                 }
-                return Ok(Attempt::Authenticated);
+                return Ok(Some(Attempt::Authenticated));
             }
             actions = match (sorted.host_key, sorted.answer) {
                 (Some(key), _) => self.judge(&key).await,
-                (None, Some(answer)) => return Ok(answer),
-                (None, None) => self.read().await?,
+                (None, answer) => return Ok(answer),
             };
         }
     }
@@ -311,7 +346,11 @@ where
         let Some(n) = within(self.deadline, self.io.read(&mut self.buf)).await else {
             return Ok(self.deadline_passed());
         };
-        match n? {
+        self.received(n?)
+    }
+
+    fn received(&mut self, n: usize) -> io::Result<Vec<Action>> {
+        match n {
             0 => Err(io::ErrorKind::UnexpectedEof.into()),
             n => Ok(self.client.process(Event::Received(&self.buf[..n]))),
         }
