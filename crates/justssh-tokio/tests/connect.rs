@@ -897,10 +897,10 @@ impl ClientHandler for Waiting {
     }
 }
 
-async fn connect_waiting<IO: AsyncRead + AsyncWrite + Unpin>(
+async fn connect_waiting<IO: AsyncRead + AsyncWrite + Unpin, H: ClientHandler>(
     io: IO,
     deadlines: Deadlines,
-    mut handler: Waiting,
+    mut handler: H,
 ) -> std::io::Result<Connected<IO>> {
     let mut client = Client::new(ClientConfig::builder(b"alice").build());
     tokio::time::timeout(
@@ -921,7 +921,13 @@ async fn connect_waiting<IO: AsyncRead + AsyncWrite + Unpin>(
 struct Gate {
     io: DuplexStream,
     shut: Arc<AtomicBool>,
-    held: Arc<Mutex<Vec<usize>>>,
+    when_shut: Shut,
+}
+
+#[derive(Debug)]
+enum Shut {
+    Hold(Arc<Mutex<Vec<usize>>>),
+    Fail,
 }
 
 impl AsyncRead for Gate {
@@ -941,8 +947,13 @@ impl AsyncWrite for Gate {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         if self.shut.load(Ordering::SeqCst) {
-            self.held.lock().unwrap().push(buf.len());
-            return Poll::Pending;
+            return match &self.when_shut {
+                Shut::Hold(held) => {
+                    held.lock().unwrap().push(buf.len());
+                    Poll::Pending
+                }
+                Shut::Fail => Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
+            };
         }
         Pin::new(&mut self.io).poll_write(cx, buf)
     }
@@ -971,7 +982,7 @@ async fn giving_up_ends_as_closed_when_the_disconnect_cannot_be_written_in_time(
         Gate {
             io: client_io,
             shut: shut.clone(),
-            held: Arc::default(),
+            when_shut: Shut::Hold(Arc::default()),
         },
         Deadlines::new().phase(Phase::Auth, Duration::from_secs(1)),
         Waiting {
@@ -999,7 +1010,7 @@ async fn a_deadline_cutting_a_write_ends_connect_without_writing_again() {
         Gate {
             io: client_io,
             shut: Arc::new(AtomicBool::new(true)),
-            held: held.clone(),
+            when_shut: Shut::Hold(held.clone()),
         },
         Deadlines::new().phase(Phase::Auth, Duration::from_millis(200)),
         Waiting {
@@ -1022,6 +1033,9 @@ async fn a_deadline_cutting_a_write_ends_connect_without_writing_again() {
     assert!(held.iter().all(|&n| n == held[0]), "{held:?}");
 }
 
+const SLOW_REASON: DisconnectReason = DisconnectReason::BY_APPLICATION;
+const SLOW_TEXT: &str = "too slow";
+
 type Asking = tokio::task::JoinHandle<std::io::Result<Accepted<DuplexStream, ()>>>;
 
 fn serve_asking(io: DuplexStream, patience: Duration) -> Asking {
@@ -1039,8 +1053,8 @@ fn serve_asking(io: DuplexStream, patience: Duration) -> Asking {
             let answered = tokio::time::timeout(patience, challenge.ask(round)).await;
             assert!(answered.is_err(), "{answered:?}");
             Verdict::<()>::Refuse {
-                reason: DisconnectReason::BY_APPLICATION,
-                description: "too slow".to_owned(),
+                reason: SLOW_REASON,
+                description: SLOW_TEXT.to_owned(),
             }
         })
         .await
@@ -1073,7 +1087,7 @@ async fn a_deadline_passing_while_the_handler_answers_ends_connect() {
 }
 
 #[tokio::test]
-async fn answers_for_a_server_that_hung_up_meanwhile_are_an_io_error() {
+async fn a_disconnect_sent_while_the_handler_answers_is_returned() {
     let (server_io, client_io) = tokio::io::duplex(1 << 16);
     let server = serve_asking(server_io, Duration::from_millis(50));
     let connected = connect_waiting(
@@ -1084,16 +1098,91 @@ async fn answers_for_a_server_that_hung_up_meanwhile_are_an_io_error() {
             banner_seen: Arc::default(),
         },
     )
-    .await;
+    .await
+    .unwrap();
     let accepted = server.await.unwrap();
     assert!(
         matches!(accepted, Ok(Accepted::Closed(Closed::Requested { .. }))),
         "{accepted:?}"
     );
     assert_eq!(
+        connected_closed(connected),
+        Closed::Peer {
+            reason: SLOW_REASON,
+            description: SLOW_TEXT.to_owned(),
+            phase: Phase::Auth,
+        }
+    );
+}
+
+struct Deafening {
+    deaf: Arc<AtomicBool>,
+    waiting: Waiting,
+}
+
+impl ClientHandler for Deafening {
+    async fn check_host_key(&mut self, _key: &[u8]) -> bool {
+        true
+    }
+
+    async fn answer(&mut self, request: &InfoRequest) -> Vec<Zeroizing<Vec<u8>>> {
+        self.deaf.store(true, Ordering::SeqCst);
+        self.waiting.answer(request).await
+    }
+}
+
+async fn answering_a_server_that_stopped_reading(
+    deadlines: Deadlines,
+    delay: Duration,
+) -> (std::io::Result<Connected<Gate>>, Duration) {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let server = serve_asking(server_io, Duration::from_secs(60));
+    let deaf = Arc::new(AtomicBool::new(false));
+    let started = std::time::Instant::now();
+    let connected = connect_waiting(
+        Gate {
+            io: client_io,
+            shut: deaf.clone(),
+            when_shut: Shut::Fail,
+        },
+        deadlines,
+        Deafening {
+            deaf,
+            waiting: Waiting {
+                delay,
+                banner_seen: Arc::default(),
+            },
+        },
+    )
+    .await;
+    let took = started.elapsed();
+    server.abort();
+    (connected, took)
+}
+
+#[tokio::test]
+async fn a_failed_write_ends_connect_though_the_server_stays_silent() {
+    let (connected, took) =
+        answering_a_server_that_stopped_reading(Deadlines::new(), Duration::ZERO).await;
+    assert_eq!(
         connected.unwrap_err().kind(),
         std::io::ErrorKind::BrokenPipe
     );
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
+#[tokio::test]
+async fn a_failed_write_ends_connect_no_later_than_the_deadline() {
+    let (connected, took) = answering_a_server_that_stopped_reading(
+        Deadlines::new().phase(Phase::Auth, Duration::from_secs(1)),
+        Duration::from_millis(500),
+    )
+    .await;
+    assert_eq!(
+        connected.unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert!(took < Duration::from_millis(1250), "{took:?}");
 }
 
 #[tokio::test]

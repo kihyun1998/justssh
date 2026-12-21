@@ -91,8 +91,8 @@ pub(crate) struct Sorted {
 /// instead of sending its attempt.
 ///
 /// An I/O error, or the peer closing the stream without `SSH_MSG_DISCONNECT`, is returned as
-/// `Err`. An attempt that meets an I/O error first reads, for at most a second, what the server
-/// sent before it, which needs the runtime's timers, and returns a disconnect found there as
+/// `Err`. An attempt that meets an I/O error first reads, for at most a second and never past the
+/// deadline, what the server sent before it, which needs the runtime's timers, and returns a disconnect found there as
 /// [`Attempt::Closed`]. After an `Err`, or when a call is dropped before it finished, the
 /// connection is unfit for another attempt: drop the login.
 pub struct Login<'a, IO, H> {
@@ -209,7 +209,7 @@ where
         (self.io, self.events)
     }
 
-    async fn attempt(
+    pub(crate) async fn attempt(
         &mut self,
         request: impl FnOnce(&mut Client) -> Vec<Action>,
     ) -> io::Result<Attempt> {
@@ -264,7 +264,7 @@ where
         }
     }
 
-    pub(crate) async fn run(&mut self, mut actions: Vec<Action>) -> io::Result<Attempt> {
+    async fn run(&mut self, mut actions: Vec<Action>) -> io::Result<Attempt> {
         loop {
             if let Some(answer) = self.settle(actions).await? {
                 return Ok(answer);
@@ -356,7 +356,7 @@ where
         }
     }
 
-    pub(crate) fn deadline_passed(&mut self) -> Vec<Action> {
+    fn deadline_passed(&mut self) -> Vec<Action> {
         let phase = self.client.phase();
         self.client.process(self.deadlines.passed(phase))
     }

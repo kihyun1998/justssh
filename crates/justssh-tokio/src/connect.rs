@@ -48,7 +48,7 @@ struct KeyQueue<'a> {
     keys: Vec<(&'a PrivateKey, Option<&'static str>)>,
     /// The number of keys given, before compatibility retries are added.
     given: usize,
-    /// The key being tried and the algorithm it was offered under.
+    /// The key being tried and the algorithm it was last offered under.
     current: usize,
     algorithm: &'static str,
     /// The methods of the last failure the method saw.
@@ -66,18 +66,27 @@ impl<'a> KeyQueue<'a> {
         }
     }
 
-    /// Offers the key at `index`, or reports that none is left.
-    fn offer(&mut self, client: &mut Client, index: usize) -> Option<Vec<Action>> {
-        let (key, algorithm) = *self.keys.get(index)?;
-        self.current = index;
+    /// The request offering the current key.
+    fn offer(&mut self, client: &mut Client) -> Vec<Action> {
+        let (key, algorithm) = self.keys[self.current];
         let sig_algs = client.server_sig_algs();
         self.algorithm = algorithm.unwrap_or_else(|| key.algorithm_for(sig_algs.as_deref()));
-        Some(client.auth_publickey_as(key, self.algorithm))
+        client.auth_publickey_as(key, self.algorithm)
+    }
+
+    fn advance(&mut self) -> bool {
+        let next = self.current + 1;
+        if next < self.keys.len() {
+            self.current = next;
+            true
+        } else {
+            false
+        }
     }
 
     /// After the server refused the current key without a signature: queues the
-    /// compatibility retry of an RSA certificate, and offers the next key.
-    fn refused(&mut self, client: &mut Client) -> Option<Vec<Action>> {
+    /// compatibility retry of an RSA certificate, and moves to the next key.
+    fn refused(&mut self) -> bool {
         let key = self.keys[self.current].0;
         if self.current < self.given
             && self.algorithm != RSA_CERT_COMPAT
@@ -85,7 +94,7 @@ impl<'a> KeyQueue<'a> {
         {
             self.keys.push((key, Some(RSA_CERT_COMPAT)));
         }
-        self.offer(client, self.current + 1)
+        self.advance()
     }
 }
 
@@ -178,7 +187,12 @@ impl<'a> Picker<'a> {
 /// of each attempt to the caller instead.
 ///
 /// An I/O error, or the peer closing the stream without `SSH_MSG_DISCONNECT`, is returned as
-/// `Err`; `client.phase()` then tells where the connection was.
+/// `Err`; `client.phase()` then tells where the connection was. Each authentication attempt,
+/// the answers to questions included, is made as a [`Login`] call makes it: it first takes in,
+/// without waiting, what the server sent since the last, and one that meets an I/O error first
+/// reads, for at most a second and never past the deadline, what the server sent before it,
+/// which needs the runtime's timers. A disconnect found either way is returned as
+/// [`Connected::Closed`] instead of the error.
 pub async fn connect<IO, H>(
     io: IO,
     client: &mut Client,
@@ -196,9 +210,9 @@ where
     };
     let mut picker = Picker::new(methods);
     let mut keys: Option<KeyQueue> = None;
-    let mut actions = login.client.auth_none();
+    let mut attempt = login.none().await?;
     loop {
-        let (allowed, partial_success) = match (login.run(actions).await?, keys.as_mut()) {
+        let (allowed, partial_success) = match (attempt, keys.as_mut()) {
             (Attempt::Authenticated, _) => {
                 let (io, events) = login.finish();
                 return Ok(Connected::Authenticated { io, events });
@@ -206,19 +220,16 @@ where
             (Attempt::Closed(closed), _) => return Ok(Connected::Closed(closed)),
             (Attempt::Questions(request), _) => {
                 let answers = within(login.deadline, login.handler.0.answer(&request)).await;
-                actions = match answers {
-                    None => login.deadline_passed(),
-                    Some(answers) => login.client.answer_prompts(answers),
-                };
+                attempt = login.answer(answers.unwrap_or_default()).await?;
                 continue;
             }
-            (Attempt::KeyRefused { .. }, Some(queue)) => match queue.refused(login.client) {
-                Some(next) => {
-                    actions = next;
+            (Attempt::KeyRefused { .. }, Some(queue)) => {
+                if queue.refused() {
+                    attempt = login.attempt(|client| queue.offer(client)).await?;
                     continue;
                 }
-                None => (queue.methods.clone(), false),
-            },
+                (queue.methods.clone(), false)
+            }
             (
                 Attempt::Failed {
                     methods,
@@ -227,13 +238,11 @@ where
                 Some(queue),
             ) if methods.iter().any(|m| m == PUBLICKEY) => {
                 queue.methods = methods.clone();
-                match queue.offer(login.client, queue.current + 1) {
-                    Some(next) => {
-                        actions = next;
-                        continue;
-                    }
-                    None => (methods, false),
+                if queue.advance() {
+                    attempt = login.attempt(|client| queue.offer(client)).await?;
+                    continue;
                 }
+                (methods, false)
             }
             (
                 Attempt::Failed {
@@ -245,15 +254,13 @@ where
             (Attempt::KeyRefused { methods }, None) => (methods, false),
         };
         keys = None;
-        actions = match picker.next(allowed, partial_success) {
+        attempt = match picker.next(allowed, partial_success) {
             Some(AuthMethod::PublicKeys(list)) => {
-                let mut queue = KeyQueue::new(list, picker.allowed.clone());
-                let first = queue.offer(login.client, 0);
-                keys = Some(queue);
-                first.unwrap_or_default()
+                let queue = keys.insert(KeyQueue::new(list, picker.allowed.clone()));
+                login.attempt(|client| queue.offer(client)).await?
             }
-            Some(AuthMethod::Password(password)) => login.client.auth_password(password.clone()),
-            Some(AuthMethod::KeyboardInteractive) => login.client.auth_keyboard_interactive(),
+            Some(AuthMethod::Password(password)) => login.password(password.clone()).await?,
+            Some(AuthMethod::KeyboardInteractive) => login.keyboard_interactive().await?,
             None => {
                 let goodbye = login.client.disconnect(
                     DisconnectReason::NO_MORE_AUTH_METHODS_AVAILABLE,
