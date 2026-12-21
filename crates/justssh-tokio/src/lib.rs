@@ -29,7 +29,8 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 /// [`BY_APPLICATION`](DisconnectReason::BY_APPLICATION), and the side that set it returns
 /// [`Closed::Local`] with [`Error::DeadlineExceeded`](justssh::Error::DeadlineExceeded). The
 /// description sent is the text given with the deadline that passed, else the one given to
-/// [`saying`](Deadlines::saying), else `deadline exceeded`.
+/// [`saying`](Deadlines::saying), else `deadline exceeded`. The text goes out as UTF-8 bytes; an
+/// OpenSSH client may show the bytes outside ASCII as octal escapes.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub struct Deadlines {
