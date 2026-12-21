@@ -75,6 +75,11 @@ pub enum Event<'a> {
     HostKeyRejected,
     /// A deadline the consumer set for the current phase has passed.
     DeadlineExceeded,
+    /// A deadline the consumer set for the current phase has passed, as
+    /// [`DeadlineExceeded`](Event::DeadlineExceeded) says, and the `SSH_MSG_DISCONNECT` sent
+    /// carries `description` in place of `deadline exceeded`. The connection still ends with
+    /// [`Error::DeadlineExceeded`].
+    DeadlineExceededSaying(&'a str),
 }
 
 /// Output of the state machines, to be carried out in order.
@@ -440,7 +445,7 @@ pub enum Error {
     TooManyAuthFailures,
     /// Authentication attempts of any outcome reached 128.
     TooManyAuthAttempts,
-    /// The consumer reported [`Event::DeadlineExceeded`].
+    /// The consumer reported [`Event::DeadlineExceeded`] or [`Event::DeadlineExceededSaying`].
     DeadlineExceeded,
     /// More input arrived while a verdict was pending than one packet could hold.
     InputOverflow,

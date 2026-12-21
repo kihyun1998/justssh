@@ -14,7 +14,8 @@ use justssh::{
     InfoRequest, Phase, Prompt, Server, ServerConfig, ServerConfigBuilder, Zeroizing,
 };
 use justssh_tokio::{
-    Accepted, AuthMethod, AuthRequest, ClientHandler, Connected, Deadlines, Verdict,
+    Accepted, Attempt, AuthMethod, AuthRequest, ClientHandler, Connected, Deadlines, Login,
+    LoginHandler, Opened, Verdict,
 };
 use justssh_wire::{Message, UserauthRequest, Writer, number};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
@@ -875,4 +876,119 @@ async fn a_password_answered_with_partial_success_goes_on_to_a_keyboard_interact
         authenticated(server).await,
         ["password", "keyboard-interactive"]
     );
+}
+
+const SAID: &str = "로그인 시간 3분이 지났습니다. 다시 접속하세요";
+const SAID_FOR_ALL: &str = "접속 제한 시간이 지났습니다";
+
+impl LoginHandler for Handler {
+    async fn check_host_key(&mut self, _key: &[u8]) -> bool {
+        true
+    }
+}
+
+async fn silent_client(deadlines: Deadlines) -> (Closed, Closed) {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(async move {
+        let mut server = Server::new(config());
+        justssh_tokio::accept(server_io, &mut server, &deadlines, |_| async {
+            Verdict::Accept(())
+        })
+        .await
+        .unwrap()
+    });
+    let mut client = Client::new(ClientConfig::builder(b"alice").build());
+    let opened = tokio::time::timeout(
+        Duration::from_secs(10),
+        Login::open(client_io, &mut client, &Deadlines::new(), Handler),
+    )
+    .await
+    .expect("the login is still opening")
+    .unwrap();
+    let mut login = match opened {
+        Opened::Ready(login) => login,
+        Opened::Closed(closed) => panic!("{closed:?}"),
+        _ => panic!("not opened"),
+    };
+    let local = match tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("accept is still waiting")
+        .unwrap()
+    {
+        Accepted::Closed(closed) => closed,
+        other => panic!("{other:?}"),
+    };
+    let peer = match login.none().await.unwrap() {
+        Attempt::Closed(closed) => closed,
+        other => panic!("{other:?}"),
+    };
+    (local, peer)
+}
+
+fn assert_said(peer: Closed, description: &str) {
+    assert_eq!(
+        peer,
+        Closed::Peer {
+            reason: DisconnectReason::BY_APPLICATION,
+            description: description.to_owned(),
+            phase: Phase::Auth,
+        }
+    );
+}
+
+const ENDED_IN_AUTH_BY_THE_DEADLINE: Closed = Closed::Local {
+    reason: DisconnectReason::BY_APPLICATION,
+    error: Error::DeadlineExceeded,
+    phase: Phase::Auth,
+};
+
+#[tokio::test]
+async fn a_deadline_passing_while_the_client_sends_nothing_tells_it_the_text_for_every_phase() {
+    let (local, peer) = silent_client(
+        Deadlines::new()
+            .phase(Phase::Auth, Duration::from_millis(300))
+            .saying(SAID_FOR_ALL),
+    )
+    .await;
+    assert_eq!(local, ENDED_IN_AUTH_BY_THE_DEADLINE);
+    assert_said(peer, SAID_FOR_ALL);
+}
+
+#[tokio::test]
+async fn the_text_of_the_deadline_that_passed_beats_a_later_one_and_the_text_for_every_phase() {
+    let (local, peer) = silent_client(
+        Deadlines::new()
+            .saying(SAID_FOR_ALL)
+            .phase_saying(Phase::Connected, Duration::from_secs(60), "later")
+            .phase_saying(Phase::Auth, Duration::from_millis(300), SAID),
+    )
+    .await;
+    assert_eq!(local, ENDED_IN_AUTH_BY_THE_DEADLINE);
+    assert_said(peer, SAID);
+}
+
+#[tokio::test]
+async fn a_deadline_with_no_text_tells_a_silent_client_deadline_exceeded() {
+    let (local, peer) =
+        silent_client(Deadlines::new().phase(Phase::Auth, Duration::from_millis(300))).await;
+    assert_eq!(local, ENDED_IN_AUTH_BY_THE_DEADLINE);
+    assert_said(peer, "deadline exceeded");
+}
+
+#[tokio::test]
+async fn a_deadline_passing_while_authenticate_judges_tells_the_client_its_text() {
+    let deadlines = Deadlines::new().phase_saying(Phase::Auth, Duration::from_millis(500), SAID);
+    let run = run(1, deadlines, || async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        Verdict::Accept(())
+    })
+    .await;
+    match run.connected {
+        Connected::Closed(peer) => assert_said(peer, SAID),
+        other => panic!("{other:?}"),
+    }
+    match run.accepted {
+        Accepted::Closed(local) => assert_eq!(local, ENDED_IN_AUTH_BY_THE_DEADLINE),
+        other => panic!("{other:?}"),
+    }
 }

@@ -904,3 +904,99 @@ async fn a_disconnect_still_on_its_way_when_the_write_fails_is_returned() {
         refused_as_slow()
     );
 }
+
+const SAID: &str = "로그인 시간 3분이 지났습니다. 다시 접속하세요";
+
+fn saying_after(limit: Duration) -> Deadlines {
+    Deadlines::new().phase_saying(Phase::Auth, limit, SAID)
+}
+
+fn told_the_deadline(phase: Phase) -> Closed {
+    Closed::Peer {
+        reason: DisconnectReason::BY_APPLICATION,
+        description: SAID.to_owned(),
+        phase,
+    }
+}
+
+async fn served_closed(server: Served) -> Closed {
+    match soon(server).await.unwrap().0 {
+        Accepted::Closed(closed) => closed,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_attempt_after_the_deadline_tells_the_server_the_deadlines_text() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let (server, _) = serve_passwords(server_io, server_config().build());
+    let mut client = client();
+    let mut login = open_with(
+        client_io,
+        &mut client,
+        &saying_after(Duration::from_millis(200)),
+        Seen::accepting(),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        soon(login.none()).await.unwrap(),
+        Attempt::Closed(ENDED_BY_THE_DEADLINE)
+    );
+    assert_eq!(served_closed(server).await, told_the_deadline(Phase::Auth));
+}
+
+#[tokio::test]
+async fn a_deadline_passing_while_the_answer_is_awaited_tells_the_server_its_text() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let server = serve(server_io, server_config().build(), |_| async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        Verdict::Reject
+    });
+    let mut client = client();
+    let mut login = open_with(
+        client_io,
+        &mut client,
+        &saying_after(Duration::from_millis(300)),
+        Seen::accepting(),
+    )
+    .await;
+    assert_eq!(
+        soon(login.password(secret("pw"))).await.unwrap(),
+        Attempt::Closed(ENDED_BY_THE_DEADLINE)
+    );
+    assert_eq!(served_closed(server).await, told_the_deadline(Phase::Auth));
+    drop(login);
+}
+
+#[tokio::test]
+async fn a_deadline_passing_while_the_host_key_is_judged_tells_the_server_its_text() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let server = serve(server_io, server_config().build(), |_| async {
+        Verdict::Accept(())
+    });
+    let mut client = client();
+    let opened = soon(Login::open(
+        client_io,
+        &mut client,
+        &saying_after(Duration::from_millis(300)),
+        Undecided,
+    ))
+    .await
+    .unwrap();
+    match opened {
+        Opened::Closed(closed) => assert_eq!(
+            closed,
+            Closed::Local {
+                reason: DisconnectReason::BY_APPLICATION,
+                error: Error::DeadlineExceeded,
+                phase: Phase::Handshake,
+            }
+        ),
+        _ => panic!("opened"),
+    }
+    assert_eq!(
+        served_closed(server).await,
+        told_the_deadline(Phase::Handshake)
+    );
+}

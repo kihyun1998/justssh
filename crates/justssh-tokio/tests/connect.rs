@@ -1022,31 +1022,28 @@ async fn a_deadline_cutting_a_write_ends_connect_without_writing_again() {
     assert!(held.iter().all(|&n| n == held[0]), "{held:?}");
 }
 
-fn serve_asking(io: DuplexStream, patience: Duration) -> tokio::task::JoinHandle<()> {
+type Asking = tokio::task::JoinHandle<std::io::Result<Accepted<DuplexStream, ()>>>;
+
+fn serve_asking(io: DuplexStream, patience: Duration) -> Asking {
     tokio::spawn(async move {
         let config = ServerConfig::builder(HostKey::ed25519_from_seed(Zeroizing::new([7; 32])))
             .password(false)
             .keyboard_interactive(true)
             .build();
         let mut server = Server::new(config);
-        let accepted =
-            justssh_tokio::accept(io, &mut server, &Deadlines::new(), |request| async move {
-                let AuthRequest::KeyboardInteractive(_, mut challenge) = request else {
-                    panic!("{request:?}");
-                };
-                let round = InfoRequest::new(Vec::new(), Vec::new(), Vec::new());
-                let answered = tokio::time::timeout(patience, challenge.ask(round)).await;
-                assert!(answered.is_err(), "{answered:?}");
-                Verdict::<()>::Refuse {
-                    reason: DisconnectReason::BY_APPLICATION,
-                    description: "too slow".to_owned(),
-                }
-            })
-            .await;
-        assert!(
-            matches!(accepted, Ok(Accepted::Closed(Closed::Requested { .. }))),
-            "{accepted:?}"
-        );
+        justssh_tokio::accept(io, &mut server, &Deadlines::new(), |request| async move {
+            let AuthRequest::KeyboardInteractive(_, mut challenge) = request else {
+                panic!("{request:?}");
+            };
+            let round = InfoRequest::new(Vec::new(), Vec::new(), Vec::new());
+            let answered = tokio::time::timeout(patience, challenge.ask(round)).await;
+            assert!(answered.is_err(), "{answered:?}");
+            Verdict::<()>::Refuse {
+                reason: DisconnectReason::BY_APPLICATION,
+                description: "too slow".to_owned(),
+            }
+        })
+        .await
     })
 }
 
@@ -1088,9 +1085,54 @@ async fn answers_for_a_server_that_hung_up_meanwhile_are_an_io_error() {
         },
     )
     .await;
-    server.await.unwrap();
+    let accepted = server.await.unwrap();
+    assert!(
+        matches!(accepted, Ok(Accepted::Closed(Closed::Requested { .. }))),
+        "{accepted:?}"
+    );
     assert_eq!(
         connected.unwrap_err().kind(),
         std::io::ErrorKind::BrokenPipe
     );
+}
+
+#[tokio::test]
+async fn a_deadline_passing_while_the_handler_answers_tells_the_server_its_text() {
+    const SAID: &str = "로그인 시간 3분이 지났습니다. 다시 접속하세요";
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let server = serve_asking(server_io, Duration::from_secs(60));
+    let connected = connect_waiting(
+        client_io,
+        Deadlines::new().phase_saying(Phase::Auth, Duration::from_secs(1), SAID),
+        Waiting {
+            delay: Duration::from_secs(60),
+            banner_seen: Arc::default(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        connected_closed(connected),
+        Closed::Local {
+            reason: DisconnectReason::BY_APPLICATION,
+            error: Error::DeadlineExceeded,
+            phase: Phase::Auth,
+        }
+    );
+    let accepted = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("accept is still waiting")
+        .unwrap()
+        .unwrap();
+    match accepted {
+        Accepted::Closed(closed) => assert_eq!(
+            closed,
+            Closed::Peer {
+                reason: DisconnectReason::BY_APPLICATION,
+                description: SAID.to_owned(),
+                phase: Phase::Auth,
+            }
+        ),
+        other => panic!("{other:?}"),
+    }
 }

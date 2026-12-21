@@ -385,6 +385,31 @@ fn an_exceeded_deadline_closes_with_the_phase_it_was_in() {
 }
 
 #[test]
+fn an_exceeded_deadline_given_a_description_disconnects_with_it() {
+    let (mut server, mut client) = at_auth(6);
+    let x = answer(
+        &mut server,
+        &mut client,
+        Event::DeadlineExceededSaying("로그인 시간 3분이 지났습니다"),
+    );
+    assert_eq!(
+        closed(&x.server),
+        Some(&Closed::Local {
+            reason: DisconnectReason::BY_APPLICATION,
+            error: Error::DeadlineExceeded,
+            phase: Phase::Auth,
+        })
+    );
+    match &x.replies[..] {
+        [Message::Disconnect(d)] => {
+            assert_eq!(d.reason, 11);
+            assert_eq!(d.description, "로그인 시간 3분이 지났습니다");
+        }
+        other => panic!("expected one disconnect, got {other:?}"),
+    }
+}
+
+#[test]
 fn a_peer_disconnect_reports_the_phase_it_arrived_in() {
     let (mut server, mut client) = at_auth(6);
     let bye = Message::Disconnect(justssh_wire::Disconnect::new(11, "bye", "")).encode();

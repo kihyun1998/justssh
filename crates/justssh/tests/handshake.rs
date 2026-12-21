@@ -289,6 +289,21 @@ fn data_before_the_connected_event_is_an_unexpected_event() {
 }
 
 #[test]
+fn a_deadline_with_a_description_before_the_connected_event_is_an_unexpected_event() {
+    let mut server = server();
+    let mut out = Out::default();
+    collect(
+        server.process(Event::DeadlineExceededSaying("too slow")),
+        &mut out,
+    );
+    assert_eq!(
+        expect_local_close(&out),
+        (DisconnectReason::PROTOCOL_ERROR, Error::UnexpectedEvent)
+    );
+    assert!(out.bytes.is_empty());
+}
+
+#[test]
 fn an_encrypted_disconnect_reaches_the_peer() {
     let (mut server, mut client) = (server(), client());
     pump(&mut server, &mut client, usize::MAX);

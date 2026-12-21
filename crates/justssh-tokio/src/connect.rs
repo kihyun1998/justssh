@@ -3,9 +3,7 @@
 use std::future::Future;
 use std::io;
 
-use justssh::{
-    Action, Client, Closed, DisconnectReason, Event, InfoRequest, PrivateKey, Zeroizing,
-};
+use justssh::{Action, Client, Closed, DisconnectReason, InfoRequest, PrivateKey, Zeroizing};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::Deadlines;
@@ -209,7 +207,7 @@ where
             (Attempt::Questions(request), _) => {
                 let answers = within(login.deadline, login.handler.0.answer(&request)).await;
                 actions = match answers {
-                    None => login.client.process(Event::DeadlineExceeded),
+                    None => login.deadline_passed(),
                     Some(answers) => login.client.answer_prompts(answers),
                 };
                 continue;

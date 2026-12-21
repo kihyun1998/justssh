@@ -24,10 +24,24 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 /// How long a connection may take to get past each phase, counted from the start of
 /// [`accept`], [`connect`] or [`Login::open`]. A deadline for a phase also bounds every phase
 /// before it.
+///
+/// A deadline that passes ends the connection with `SSH_MSG_DISCONNECT`, reason
+/// [`BY_APPLICATION`](DisconnectReason::BY_APPLICATION), and the side that set it returns
+/// [`Closed::Local`] with [`Error::DeadlineExceeded`](justssh::Error::DeadlineExceeded). The
+/// description sent is the text given with the deadline that passed, else the one given to
+/// [`saying`](Deadlines::saying), else `deadline exceeded`.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default)]
 pub struct Deadlines {
-    phases: Vec<(Phase, Duration)>,
+    phases: Vec<Limit>,
+    saying: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Limit {
+    phase: Phase,
+    limit: Duration,
+    saying: Option<String>,
 }
 
 impl Deadlines {
@@ -39,17 +53,49 @@ impl Deadlines {
     /// The connection must have left `phase` within `limit` of starting. x/crypto/ssh's
     /// handshake timeout is `phase(Phase::Auth, …)`.
     pub fn phase(mut self, phase: Phase, limit: Duration) -> Self {
-        self.phases.push((phase, limit));
+        self.phases.push(Limit {
+            phase,
+            limit,
+            saying: None,
+        });
+        self
+    }
+
+    /// [`phase`](Deadlines::phase), telling the peer `text` when this deadline ends the
+    /// connection.
+    pub fn phase_saying(mut self, phase: Phase, limit: Duration, text: impl Into<String>) -> Self {
+        self.phases.push(Limit {
+            phase,
+            limit,
+            saying: Some(text.into()),
+        });
+        self
+    }
+
+    /// Tells the peer `text` when a deadline given without one ends the connection.
+    pub fn saying(mut self, text: impl Into<String>) -> Self {
+        self.saying = Some(text.into());
         self
     }
 
     /// The earliest deadline still binding a connection in `current`.
-    fn until(&self, start: Instant, current: Phase) -> Option<Instant> {
+    fn binding(&self, current: Phase) -> Option<&Limit> {
         self.phases
             .iter()
-            .filter(|(p, _)| rank(current) <= rank(*p))
-            .map(|(_, limit)| start + *limit)
-            .min()
+            .filter(|l| rank(current) <= rank(l.phase))
+            .min_by_key(|l| l.limit)
+    }
+
+    fn until(&self, start: Instant, current: Phase) -> Option<Instant> {
+        self.binding(current).map(|l| start + l.limit)
+    }
+
+    fn passed(&self, current: Phase) -> Event<'_> {
+        let text = self.binding(current).and_then(|l| l.saying.as_deref());
+        match text.or(self.saying.as_deref()) {
+            Some(text) => Event::DeadlineExceededSaying(text),
+            None => Event::DeadlineExceeded,
+        }
     }
 }
 
@@ -369,7 +415,7 @@ where
                     description: &description,
                 }),
                 Judged::Failed(actions) => actions,
-                Judged::Deadline => server.process(Event::DeadlineExceeded),
+                Judged::Deadline => server.process(deadlines.passed(server.phase())),
                 Judged::Closed(closed) => return Ok(Accepted::Closed(closed)),
             };
             continue;
@@ -380,7 +426,7 @@ where
             None => Some(io.read(&mut buf).await),
         };
         actions = match read {
-            None => server.process(Event::DeadlineExceeded),
+            None => server.process(deadlines.passed(server.phase())),
             Some(n) => match n? {
                 0 => return Err(io::ErrorKind::UnexpectedEof.into()),
                 n => server.process(Event::Received(&buf[..n])),

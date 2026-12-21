@@ -211,7 +211,7 @@ where
     ) -> io::Result<Attempt> {
         let overdue = self.deadline.is_some_and(|at| at <= Instant::now());
         let actions = if overdue {
-            self.client.process(Event::DeadlineExceeded)
+            self.deadline_passed()
         } else {
             request(self.client)
         };
@@ -300,23 +300,26 @@ where
     }
 
     async fn judge(&mut self, key: &[u8]) -> Vec<Action> {
-        let verdict = within(self.deadline, self.handler.check_host_key(key)).await;
-        self.client.process(match verdict {
-            None => Event::DeadlineExceeded,
-            Some(true) => Event::HostKeyAccepted,
-            Some(false) => Event::HostKeyRejected,
-        })
+        match within(self.deadline, self.handler.check_host_key(key)).await {
+            None => self.deadline_passed(),
+            Some(true) => self.client.process(Event::HostKeyAccepted),
+            Some(false) => self.client.process(Event::HostKeyRejected),
+        }
     }
 
     async fn read(&mut self) -> io::Result<Vec<Action>> {
-        let event = match within(self.deadline, self.io.read(&mut self.buf)).await {
-            None => Event::DeadlineExceeded,
-            Some(n) => match n? {
-                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
-                n => Event::Received(&self.buf[..n]),
-            },
+        let Some(n) = within(self.deadline, self.io.read(&mut self.buf)).await else {
+            return Ok(self.deadline_passed());
         };
-        Ok(self.client.process(event))
+        match n? {
+            0 => Err(io::ErrorKind::UnexpectedEof.into()),
+            n => Ok(self.client.process(Event::Received(&self.buf[..n]))),
+        }
+    }
+
+    pub(crate) fn deadline_passed(&mut self) -> Vec<Action> {
+        let phase = self.client.phase();
+        self.client.process(self.deadlines.passed(phase))
     }
 }
 

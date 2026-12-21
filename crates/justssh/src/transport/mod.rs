@@ -409,6 +409,11 @@ impl Transport {
             Event::DeadlineExceeded if self.started => {
                 self.fail(DisconnectReason::BY_APPLICATION, Error::DeadlineExceeded)
             }
+            Event::DeadlineExceededSaying(description) if self.started => self.fail_saying(
+                DisconnectReason::BY_APPLICATION,
+                Error::DeadlineExceeded,
+                description,
+            ),
             _ => self.fail(DisconnectReason::PROTOCOL_ERROR, Error::UnexpectedEvent),
         }
         std::mem::take(&mut self.actions)
@@ -652,11 +657,15 @@ impl Transport {
 
     /// Ends the connection because of `error`, telling the peer first when the stream is open.
     fn fail(&mut self, reason: DisconnectReason, error: Error) {
+        let description = error.to_string();
+        self.fail_saying(reason, error, &description);
+    }
+
+    fn fail_saying(&mut self, reason: DisconnectReason, error: Error, description: &str) {
         if self.phase == Phase::Closed {
             return;
         }
         if self.started {
-            let description = error.to_string();
             self.send(&Message::Disconnect(Disconnect::new(
                 reason.code(),
                 description,
