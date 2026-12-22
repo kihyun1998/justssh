@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "justssh"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "justssh-wire"
-version = "0.6.1"
+version = "0.6.2"
 
 [[package]]
 name = "keccak"
