@@ -516,7 +516,7 @@ async fn a_verdict_given_while_the_client_owes_answers_ends_the_attempt_at_once(
 }
 
 async fn drive(
-    io: &mut DuplexStream,
+    io: &mut (impl AsyncRead + AsyncWrite + Unpin),
     client: &mut Client,
     mut actions: Vec<Action>,
     done: impl Fn(&Client, &[Action]) -> bool,
@@ -543,6 +543,22 @@ async fn drive(
         assert!(n > 0, "the server closed the stream; saw {seen:?}");
         actions = client.process(Event::Received(&buf[..n]));
     }
+}
+
+async fn client_at_auth(io: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Client {
+    let mut client = Client::new(ClientConfig::builder(b"alice").build());
+    let first = client.process(Event::Connected);
+    drive(io, &mut client, first, |c, _| c.phase() == Phase::Auth).await;
+    client
+}
+
+async fn get_a_round(io: &mut (impl AsyncRead + AsyncWrite + Unpin), client: &mut Client) {
+    let start = client.auth_keyboard_interactive();
+    drive(io, client, start, |_, seen| {
+        seen.iter()
+            .any(|a| matches!(a, Action::KeyboardInteractive(_)))
+    })
+    .await;
 }
 
 async fn in_place_of_answers(
@@ -575,15 +591,8 @@ async fn in_place_of_answers(
         (accepted, attempts)
     });
     let client_side = async {
-        let mut client = Client::new(ClientConfig::builder(b"alice").build());
-        let first = client.process(Event::Connected);
-        drive(&mut io, &mut client, first, |c, _| c.phase() == Phase::Auth).await;
-        let start = client.auth_keyboard_interactive();
-        drive(&mut io, &mut client, start, |_, seen| {
-            seen.iter()
-                .any(|a| matches!(a, Action::KeyboardInteractive(_)))
-        })
-        .await;
+        let mut client = client_at_auth(&mut io).await;
+        get_a_round(&mut io, &mut client).await;
         let sent = in_place(&mut client);
         let seen = drive(&mut io, &mut client, sent, |c, seen| {
             c.phase() == Phase::Connected
@@ -661,8 +670,20 @@ async fn a_new_request_in_place_of_the_answers_abandons_the_attempt_and_is_judge
 #[derive(Debug)]
 struct Gate {
     io: DuplexStream,
+    broken: Arc<AtomicBool>,
     shut: Arc<AtomicBool>,
     held: Arc<Mutex<Vec<usize>>>,
+}
+
+impl Gate {
+    fn new(io: DuplexStream) -> Self {
+        Gate {
+            io,
+            broken: Arc::default(),
+            shut: Arc::default(),
+            held: Arc::default(),
+        }
+    }
 }
 
 impl AsyncRead for Gate {
@@ -671,6 +692,9 @@ impl AsyncRead for Gate {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()));
+        }
         Pin::new(&mut self.io).poll_read(cx, buf)
     }
 }
@@ -700,13 +724,8 @@ impl AsyncWrite for Gate {
 #[tokio::test]
 async fn a_deadline_cutting_a_rounds_write_ends_accept_without_writing_again() {
     let (server_io, client_io) = tokio::io::duplex(1 << 16);
-    let shut = Arc::new(AtomicBool::new(false));
-    let held = Arc::new(Mutex::new(Vec::new()));
-    let gate = Gate {
-        io: server_io,
-        shut: shut.clone(),
-        held: held.clone(),
-    };
+    let gate = Gate::new(server_io);
+    let (shut, held) = (gate.shut.clone(), gate.held.clone());
     let server = tokio::spawn(async move {
         let config = kbd_config();
         let mut server = Server::new(config);
@@ -847,9 +866,7 @@ async fn a_password_answered_with_partial_success_goes_on_to_a_keyboard_interact
         other => panic!("{other:?}"),
     });
     let client_side = async {
-        let mut client = Client::new(ClientConfig::builder(b"alice").build());
-        let first = client.process(Event::Connected);
-        drive(&mut io, &mut client, first, |c, _| c.phase() == Phase::Auth).await;
+        let mut client = client_at_auth(&mut io).await;
         let password = client.auth_password(Zeroizing::new(b"pw".to_vec()));
         let seen = drive(&mut io, &mut client, password, |_, seen| {
             seen.iter().any(|a| matches!(a, Action::AuthFailure { .. }))
@@ -991,4 +1008,222 @@ async fn a_deadline_passing_while_authenticate_judges_tells_the_client_its_text(
         Accepted::Closed(local) => assert_eq!(local, ENDED_IN_AUTH_BY_THE_DEADLINE),
         other => panic!("{other:?}"),
     }
+}
+
+struct Left {
+    accepted: std::io::Result<Accepted<(), ()>>,
+    took: Duration,
+    verdict_dropped: bool,
+}
+
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+async fn left_unjudged<S, C, K>(
+    server_io: S,
+    mut io: C,
+    answers: bool,
+    leave: impl AsyncFnOnce(C, Client) -> K,
+) -> Left
+where
+    S: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug,
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut server = Server::new(builder().keyboard_interactive(true).build());
+    let deadlines = Deadlines::new().phase(Phase::Auth, Duration::from_secs(30));
+    let asked = tokio::sync::Notify::new();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let left_at = Mutex::new(None);
+    let server_side = async {
+        let accepted = justssh_tokio::accept(server_io, &mut server, &deadlines, |request| {
+            let guard = SetOnDrop(dropped.clone());
+            let asked = &asked;
+            async move {
+                let _guard = guard;
+                if let AuthRequest::KeyboardInteractive(_, mut challenge) = request {
+                    challenge.ask(rounds().remove(0)).await.unwrap();
+                }
+                asked.notify_one();
+                std::future::pending::<Verdict<()>>().await
+            }
+        })
+        .await;
+        let accepted = accepted.map(|a| match a {
+            Accepted::Closed(closed) => Accepted::Closed(closed),
+            other => panic!("{other:?}"),
+        });
+        (accepted, tokio::time::Instant::now())
+    };
+    let client_side = async {
+        let mut client = client_at_auth(&mut io).await;
+        if answers {
+            get_a_round(&mut io, &mut client).await;
+            let given = [b"x", b"y"].map(|a| Zeroizing::new(a.to_vec()));
+            let sent = client.answer_prompts(given.to_vec());
+            drive(&mut io, &mut client, sent, |_, _| true).await;
+        } else {
+            let sent = client.auth_password(Zeroizing::new(b"pw".to_vec()));
+            drive(&mut io, &mut client, sent, |_, _| true).await;
+        }
+        asked.notified().await;
+        *left_at.lock().unwrap() = Some(tokio::time::Instant::now());
+        leave(io, client).await
+    };
+    let ((accepted, ended), _kept) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(server_side, client_side)
+    })
+    .await
+    .expect("accept is still waiting");
+    let left_at = left_at.lock().unwrap().unwrap();
+    Left {
+        accepted,
+        took: ended - left_at,
+        verdict_dropped: dropped.load(Ordering::SeqCst),
+    }
+}
+
+async fn tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+    let (accepted, client) = tokio::join!(listener.accept(), client);
+    (accepted.unwrap().0, client.unwrap())
+}
+
+#[tokio::test]
+async fn a_read_error_while_the_password_is_judged_ends_accept_with_that_error() {
+    let (io, client_io) = tokio::io::duplex(1 << 16);
+    let server_io = Gate::new(io);
+    let broken = server_io.broken.clone();
+    let left = left_unjudged(server_io, client_io, false, async |io, _| {
+        broken.store(true, Ordering::SeqCst);
+        drop(io);
+    })
+    .await;
+    assert_left_with(left, std::io::ErrorKind::ConnectionReset);
+}
+
+fn assert_left_with(left: Left, error: std::io::ErrorKind) {
+    match left.accepted {
+        Err(e) => assert_eq!(e.kind(), error),
+        Ok(other) => panic!("{other:?}"),
+    }
+    assert!(left.took < Duration::from_secs(2), "{:?}", left.took);
+    assert!(left.verdict_dropped);
+}
+
+#[tokio::test]
+async fn a_client_closing_while_its_password_is_judged_ends_accept_at_once() {
+    let (server_io, client_io) = tcp_pair().await;
+    let left = left_unjudged(server_io, client_io, false, async |io, _| drop(io)).await;
+    assert_left_with(left, std::io::ErrorKind::UnexpectedEof);
+}
+
+#[tokio::test]
+async fn a_client_closing_while_its_answers_are_judged_ends_accept_at_once() {
+    let (server_io, client_io) = tcp_pair().await;
+    let left = left_unjudged(server_io, client_io, true, async |io, _| drop(io)).await;
+    assert_left_with(left, std::io::ErrorKind::UnexpectedEof);
+}
+
+async fn say_bye(io: &mut DuplexStream, client: &mut Client) {
+    let bye = client.disconnect(DisconnectReason::AUTH_CANCELLED_BY_USER, "changed my mind");
+    drive(io, client, bye, |_, _| true).await;
+}
+
+fn assert_left_saying_bye(left: Left) {
+    match left.accepted {
+        Ok(Accepted::Closed(closed)) => assert_eq!(
+            closed,
+            Closed::Peer {
+                reason: DisconnectReason::AUTH_CANCELLED_BY_USER,
+                description: "changed my mind".to_owned(),
+                phase: Phase::Auth,
+            }
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(left.took < Duration::from_secs(2), "{:?}", left.took);
+    assert!(left.verdict_dropped);
+}
+
+#[tokio::test]
+async fn a_client_disconnecting_while_it_is_judged_ends_accept_with_its_reason() {
+    for answers in [false, true] {
+        let (server_io, client_io) = tokio::io::duplex(1 << 16);
+        let left = left_unjudged(server_io, client_io, answers, async |mut io, mut client| {
+            say_bye(&mut io, &mut client).await;
+            io
+        })
+        .await;
+        assert_left_saying_bye(left);
+    }
+}
+
+#[tokio::test]
+async fn the_reason_of_a_client_that_disconnects_and_closes_wins_over_the_close() {
+    let (server_io, client_io) = tokio::io::duplex(1 << 16);
+    let left = left_unjudged(server_io, client_io, false, async |mut io, mut client| {
+        say_bye(&mut io, &mut client).await;
+        drop(io);
+    })
+    .await;
+    assert_left_saying_bye(left);
+}
+
+#[tokio::test]
+async fn a_client_sending_more_than_is_held_while_it_is_judged_is_answered_in_order() {
+    let (server_io, mut io) = tokio::io::duplex(1 << 16);
+    let mut server = Server::new(builder().build());
+    let judged = Mutex::new(Vec::new());
+    let deadlines = Deadlines::new();
+    let server_side = justssh_tokio::accept(server_io, &mut server, &deadlines, |request| {
+        let AuthRequest::Password(request) = request else {
+            panic!("{request:?}");
+        };
+        let mut judged = judged.lock().unwrap();
+        judged.push(request.password().to_vec());
+        let first = judged.len() == 1;
+        async move {
+            if first {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                return Verdict::Reject;
+            }
+            Verdict::Accept(())
+        }
+    });
+    let client_side = async {
+        let mut client = client_at_auth(&mut io).await;
+        let mut sent = client.auth_password(Zeroizing::new(b"first".to_vec()));
+        let ignored = [[2, 0, 0, 0x7f, 0xfb].as_slice(), &[0; 0x7ffb]].concat();
+        for _ in 0..32 {
+            sent.extend(client.send_raw(&ignored));
+        }
+        let mut second = vec![0, 0, 0, 0, 6];
+        second.extend(b"second");
+        let second = UserauthRequest::new(b"alice".to_vec(), "ssh-connection", "password", second);
+        sent.extend(client.send_raw(&Message::UserauthRequest(second).encode()));
+        drive(&mut io, &mut client, sent, |_, seen| {
+            seen.iter().any(|a| matches!(a, Action::AuthFailure { .. }))
+        })
+        .await;
+        io
+    };
+    let (accepted, _io) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(server_side, client_side)
+    })
+    .await
+    .expect("still waiting");
+    assert!(
+        matches!(accepted, Ok(Accepted::Authenticated { .. })),
+        "{accepted:?}"
+    );
+    assert_eq!(
+        *judged.lock().unwrap(),
+        [b"first".to_vec(), b"second".to_vec()]
+    );
 }

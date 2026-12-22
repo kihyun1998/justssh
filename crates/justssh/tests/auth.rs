@@ -62,15 +62,20 @@ struct Exchange {
     info_requests: Vec<Vec<u8>>,
 }
 
+fn sent(client: &mut Client, payload: &[u8]) -> Vec<u8> {
+    client
+        .send_raw(payload)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::Write(b) => Some(b),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
 fn deliver(server: &mut Server, client: &mut Client, payloads: &[Vec<u8>]) -> Exchange {
-    let mut bytes = Vec::new();
-    for p in payloads {
-        for a in client.send_raw(p) {
-            if let Action::Write(b) = a {
-                bytes.extend(b);
-            }
-        }
-    }
+    let bytes: Vec<u8> = payloads.iter().flat_map(|p| sent(client, p)).collect();
     let actions = server.process(Event::Received(&bytes));
     exchange(client, actions)
 }
@@ -421,6 +426,180 @@ fn a_peer_disconnect_reports_the_phase_it_arrived_in() {
             ..
         })
     ));
+}
+
+fn bye() -> Vec<u8> {
+    Message::Disconnect(justssh_wire::Disconnect::new(11, "bye", "")).encode()
+}
+
+fn left_saying_bye() -> Closed {
+    Closed::Peer {
+        reason: DisconnectReason::BY_APPLICATION,
+        description: "bye".to_owned(),
+        phase: Phase::Auth,
+    }
+}
+
+#[test]
+fn a_disconnect_while_a_verdict_is_pending_ends_the_connection_with_its_reason() {
+    let (mut server, mut client) = at_auth(6);
+    let x = deliver(&mut server, &mut client, &[password(b"pw")]);
+    assert_eq!(password_requests(&x.server).len(), 1);
+    let x = deliver(&mut server, &mut client, &[bye()]);
+    assert_eq!(closed(&x.server), Some(&left_saying_bye()));
+    assert_eq!(server.phase(), Phase::Closed);
+    assert!(x.replies.is_empty(), "{:?}", x.replies);
+}
+
+#[test]
+fn a_disconnect_behind_other_messages_ends_the_connection_while_the_verdict_is_pending() {
+    let ignore = Message::Ignore(justssh_wire::Ignore::new(vec![0; 40])).encode();
+    let (mut server, mut client) = at_auth(6);
+    let x = deliver(
+        &mut server,
+        &mut client,
+        &[password(b"pw"), ignore, password(b"next"), bye()],
+    );
+    assert_eq!(password_requests(&x.server).len(), 1);
+    assert_eq!(closed(&x.server), Some(&left_saying_bye()));
+}
+
+#[test]
+fn a_disconnect_while_answers_await_a_verdict_ends_the_connection_with_its_reason() {
+    let (mut server, mut client) = kbd_at_auth(6);
+    deliver(&mut server, &mut client, &[keyboard_interactive()]);
+    answer(
+        &mut server,
+        &mut client,
+        Event::AuthInfoRequest(&otp_round()),
+    );
+    let x = deliver(
+        &mut server,
+        &mut client,
+        &[info_response(&[b"x", b"y"]), bye()],
+    );
+    assert_eq!(answers(&x.server).len(), 1);
+    assert_eq!(closed(&x.server), Some(&left_saying_bye()));
+}
+
+#[test]
+fn input_filling_the_room_a_pending_verdict_leaves_is_held_and_one_byte_more_is_not() {
+    for over in [0, 1] {
+        let (mut server, mut client) = at_auth(6);
+        assert_eq!(server.input_room(), usize::MAX);
+        deliver(&mut server, &mut client, &[password(b"pw")]);
+        let room = server.input_room();
+        assert_eq!(room, 256 * 1024 + 4 + 64);
+        let next = sent(&mut client, &none());
+        assert!(server.process(Event::Received(&next)).is_empty());
+        assert_eq!(server.input_room(), room - next.len());
+        let rest = vec![0; room - next.len() + over];
+        let actions = server.process(Event::Received(&rest));
+        if over == 0 {
+            assert!(actions.is_empty(), "{actions:?}");
+            assert_eq!(server.input_room(), 0);
+        } else {
+            assert!(matches!(
+                closed(&actions),
+                Some(Closed::Local {
+                    error: Error::InputOverflow,
+                    ..
+                })
+            ));
+        }
+    }
+}
+
+#[test]
+fn a_request_received_with_more_than_the_room_behind_it_leaves_none() {
+    let (mut server, mut client) = at_auth(6);
+    let mut bytes = sent(&mut client, &password(b"pw"));
+    bytes.extend(vec![0; 512 * 1024]);
+    let actions = server.process(Event::Received(&bytes));
+    assert_eq!(password_requests(&actions).len(), 1);
+    assert_eq!(server.input_room(), 0);
+}
+
+#[test]
+fn input_handled_after_a_verdict_no_longer_takes_the_room_of_the_next() {
+    let (mut server, mut client) = at_auth(6);
+    deliver(&mut server, &mut client, &[password(b"pw")]);
+    let room = server.input_room();
+    deliver(&mut server, &mut client, &[none(), password(b"next")]);
+    assert!(server.input_room() < room);
+    let x = answer(&mut server, &mut client, Event::AuthRejected);
+    assert_eq!(password_requests(&x.server).len(), 1);
+    assert_eq!(server.input_room(), room);
+}
+
+#[test]
+fn an_unknown_message_held_during_a_verdict_is_answered_with_its_own_sequence_number() {
+    let sequence_of_unimplemented = |held: bool| {
+        let (mut server, mut client) = at_auth(6);
+        let mut messages = vec![password(b"pw")];
+        if held {
+            messages.extend([vec![200], vec![2, 0, 0, 0, 0]]);
+        }
+        deliver(&mut server, &mut client, &messages);
+        let mut x = answer(&mut server, &mut client, Event::AuthAccepted);
+        if !held {
+            x = deliver(&mut server, &mut client, &[vec![200]]);
+        }
+        match x.replies.last() {
+            Some(Message::Unimplemented(u)) => u.sequence_number,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        sequence_of_unimplemented(true),
+        sequence_of_unimplemented(false)
+    );
+}
+
+#[test]
+fn input_that_cannot_be_read_ends_the_connection_only_after_what_came_before_it() {
+    let (mut server, mut client) = at_auth(6);
+    deliver(&mut server, &mut client, &[password(b"pw")]);
+    let mut bytes = sent(&mut client, &none());
+    let mut forged = sent(&mut client, &none());
+    *forged.last_mut().unwrap() ^= 1;
+    bytes.extend(forged);
+    assert!(server.process(Event::Received(&bytes)).is_empty());
+    let x = answer(&mut server, &mut client, Event::AuthRejected);
+    assert_eq!(x.replies.iter().filter_map(failure_methods).count(), 2);
+    assert!(matches!(
+        closed(&x.server),
+        Some(Closed::Local {
+            error: Error::MacMismatch,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn nothing_after_a_key_change_is_read_under_the_old_keys_while_a_verdict_is_pending() {
+    let (mut server, mut client) = at_auth(6);
+    deliver(&mut server, &mut client, &[password(b"pw")]);
+    let init = Message::KexEcdhInit(justssh_wire::KexEcdhInit::new([9; 32].to_vec())).encode();
+    let new_keys = Message::NewKeys(justssh_wire::NewKeys::default()).encode();
+    let mut bytes = Vec::new();
+    for payload in [client_kexinit(|_| ()), init, new_keys, password(b"next")] {
+        bytes.extend(sent(&mut client, &payload));
+    }
+    assert!(server.process(Event::Received(&bytes)).is_empty());
+    let actions = server.process(Event::AuthRejected);
+    assert!(password_requests(&actions).is_empty());
+    assert!(
+        matches!(
+            closed(&actions),
+            Some(Closed::Local {
+                error: Error::MalformedPacket | Error::MacMismatch,
+                ..
+            })
+        ),
+        "{:?}",
+        closed(&actions)
+    );
 }
 
 #[test]

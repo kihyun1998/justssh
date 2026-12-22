@@ -158,8 +158,8 @@ impl Challenge {
     /// client's answers do not match the round, the attempt counts as a failure and [`accept`]
     /// drops `authenticate`; if the client sends a new request in their place, [`accept`] drops
     /// it without counting the attempt and judges the new request; if the connection ends, as it
-    /// does when that request names another user or a deadline passes, [`accept`] drops it too
-    /// and returns how it ended.
+    /// does when that request names another user, the client leaves or a deadline passes,
+    /// [`accept`] drops it too and returns how it ended.
     pub async fn ask(&mut self, round: InfoRequest) -> Option<InfoResponse> {
         let (answers, answered) = oneshot::channel();
         self.rounds.send((round, answers)).await.ok()?;
@@ -261,18 +261,21 @@ where
     });
     let mut owed: Option<oneshot::Sender<InfoResponse>> = None;
     loop {
-        let reading = owed.is_some();
+        let room = server.input_room().min(buf.len());
         let next = poll_fn(|cx| {
             if let Poll::Ready(v) = verdict.as_mut().poll(cx) {
                 return Poll::Ready(Next::Verdict(v));
             }
-            if reading {
-                let mut read = ReadBuf::new(buf);
+            if owed.is_none()
+                && let Poll::Ready(Some(round)) = rounds.poll_recv(cx)
+            {
+                return Poll::Ready(Next::Round(round));
+            }
+            if room > 0 {
+                let mut read = ReadBuf::new(&mut buf[..room]);
                 if let Poll::Ready(r) = Pin::new(&mut *io).poll_read(cx, &mut read) {
                     return Poll::Ready(Next::Read(r.map(|()| read.filled().len())));
                 }
-            } else if let Poll::Ready(Some(round)) = rounds.poll_recv(cx) {
-                return Poll::Ready(Next::Round(round));
             }
             match expiry.as_mut().poll(cx) {
                 Poll::Ready(()) => Poll::Ready(Next::Deadline),
@@ -343,6 +346,11 @@ pub enum Verdict<T> {
 /// answers it and which may take as long as it needs; the connection waits, and other
 /// connections are not held up. A keyboard-interactive attempt comes with a [`Challenge`] that
 /// asks the client rounds of questions before the verdict.
+///
+/// A client that leaves while `authenticate` judges ends `accept` at once, and the future
+/// `authenticate` returned is dropped where it waits. What such a client sent before is not
+/// judged. If it sent as much as [`Server::input_room`] allows, or more, its leaving is seen only
+/// once `authenticate` answers or a deadline passes.
 ///
 /// An I/O error, or the peer closing the stream without `SSH_MSG_DISCONNECT`, is returned as
 /// `Err`; `server.phase()` then tells where the connection was.

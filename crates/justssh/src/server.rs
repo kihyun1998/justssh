@@ -68,6 +68,13 @@ impl Server {
         self.transport.process(event)
     }
 
+    /// How many more bytes [`Event::Received`] may bring before the verdict now pending; one more
+    /// ends the connection with [`Error::InputOverflow`](crate::Error::InputOverflow). While no
+    /// verdict is pending nothing bounds them, and this is `usize::MAX`.
+    pub fn input_room(&self) -> usize {
+        self.transport.input_room()
+    }
+
     /// Sends `SSH_MSG_DISCONNECT` and ends the connection.
     pub fn disconnect(&mut self, reason: DisconnectReason, description: &str) -> Vec<Action> {
         self.transport.disconnect(reason, description)

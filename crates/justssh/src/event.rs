@@ -89,23 +89,25 @@ pub enum Action {
     /// Bytes to send to the peer.
     Write(Vec<u8>),
     /// A client sent a `none` request (RFC 4252 §5.2), and the server was built with
-    /// [`none_requests(true)`](crate::ServerConfigBuilder::none_requests). Nothing further is
-    /// processed until the consumer answers with [`Event::AuthAccepted`], which authenticates
-    /// the client, [`Event::AuthRejected`], [`Event::AuthRejectedWith`],
-    /// [`Event::AuthPartialSuccess`] or [`Event::AuthRefused`]. None comes after a partial
-    /// success.
+    /// [`none_requests(true)`](crate::ServerConfigBuilder::none_requests). Until the consumer
+    /// answers with [`Event::AuthAccepted`], which authenticates the client,
+    /// [`Event::AuthRejected`], [`Event::AuthRejectedWith`], [`Event::AuthPartialSuccess`] or
+    /// [`Event::AuthRefused`], nothing further is processed but an `SSH_MSG_DISCONNECT`, as for
+    /// [`Action::PasswordRequest`]. None comes after a partial success.
     NoneRequest(NoneRequest),
-    /// A client asks to authenticate with a password. Nothing further is processed until the
-    /// consumer answers with [`Event::AuthAccepted`], [`Event::AuthRejected`],
-    /// [`Event::AuthRejectedWith`], [`Event::AuthPartialSuccess`] or [`Event::AuthRefused`].
+    /// A client asks to authenticate with a password. Until the consumer answers with
+    /// [`Event::AuthAccepted`], [`Event::AuthRejected`], [`Event::AuthRejectedWith`],
+    /// [`Event::AuthPartialSuccess`] or [`Event::AuthRefused`], nothing further is processed but
+    /// an `SSH_MSG_DISCONNECT`, which ends the connection at once.
     PasswordRequest(PasswordRequest),
-    /// A client asks to authenticate with keyboard-interactive (RFC 4256). Nothing further is
-    /// processed until the consumer answers with a round, [`Event::AuthInfoRequest`], or a
-    /// verdict, [`Event::AuthAccepted`], [`Event::AuthRejected`], [`Event::AuthRejectedWith`],
-    /// [`Event::AuthPartialSuccess`] or [`Event::AuthRefused`].
+    /// A client asks to authenticate with keyboard-interactive (RFC 4256). Until the consumer
+    /// answers with a round, [`Event::AuthInfoRequest`], or a verdict, [`Event::AuthAccepted`],
+    /// [`Event::AuthRejected`], [`Event::AuthRejectedWith`], [`Event::AuthPartialSuccess`] or
+    /// [`Event::AuthRefused`], nothing further is processed but an `SSH_MSG_DISCONNECT`, as for
+    /// [`Action::PasswordRequest`].
     KeyboardInteractiveRequest(KeyboardInteractiveRequest),
-    /// The client's answers to the last round of keyboard-interactive questions. Nothing further
-    /// is processed until the consumer answers with another round or a verdict, as for
+    /// The client's answers to the last round of keyboard-interactive questions. The consumer
+    /// answers with another round or a verdict, and until then input waits, as for
     /// [`Action::KeyboardInteractiveRequest`].
     InfoResponse(InfoResponse),
     /// The keyboard-interactive attempt ended without the consumer's verdict, and the consumer

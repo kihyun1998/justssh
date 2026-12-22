@@ -8,6 +8,8 @@ mod packet;
 mod userauth;
 mod version;
 
+use std::collections::VecDeque;
+
 use justssh_wire::{
     Disconnect, ExtInfo, KexEcdhInit, KexEcdhReply, KexInit, Message, NewKeys, Pong, ServiceAccept,
     ServiceRequest, Unimplemented, UserauthFailure, UserauthSuccess, number,
@@ -126,6 +128,21 @@ impl Preference {
     }
 }
 
+struct Arrived {
+    payload: std::ops::Range<usize>,
+    used: usize,
+    seq: u32,
+    first: bool,
+}
+
+struct Early {
+    payload: Zeroizing<Vec<u8>>,
+    used: usize,
+    seq: u32,
+}
+
+type Unreadable = (DisconnectReason, Error);
+
 /// Key exchange state that lives only until `SSH_MSG_NEWKEYS`.
 struct Exchange {
     /// The client's secret and its public value as hashed.
@@ -147,6 +164,8 @@ pub(crate) struct Transport {
     inbuf: Zeroizing<Vec<u8>>,
     /// How much of the front of `inbuf` has been handled and zeroed.
     inbuf_head: usize,
+    early: VecDeque<Result<Early, Unreadable>>,
+    early_bytes: usize,
     handshake: Handshake,
     in_seq: u32,
     out_seq: u32,
@@ -216,6 +235,8 @@ impl Transport {
             version_budget: version::MAX_TOTAL,
             inbuf: Zeroizing::new(Vec::new()),
             inbuf_head: 0,
+            early: VecDeque::new(),
+            early_bytes: 0,
             handshake: Handshake {
                 local_version,
                 peer_version: None,
@@ -344,7 +365,7 @@ impl Transport {
                     self.inbuf_head = 0;
                 }
                 self.inbuf.extend_from_slice(bytes);
-                if self.waiting() && self.inbuf.len() - self.inbuf_head > PENDING_INPUT {
+                if self.waiting() && self.unhandled_input() > PENDING_INPUT {
                     self.fail(DisconnectReason::PROTOCOL_ERROR, Error::InputOverflow);
                 } else {
                     self.drain();
@@ -474,6 +495,18 @@ impl Transport {
     /// Whether received input waits for a verdict from the consumer.
     fn waiting(&self) -> bool {
         self.auth_pending() || self.host_key_pending.is_some()
+    }
+
+    pub(crate) fn input_room(&self) -> usize {
+        if self.waiting() {
+            PENDING_INPUT.saturating_sub(self.unhandled_input())
+        } else {
+            usize::MAX
+        }
+    }
+
+    fn unhandled_input(&self) -> usize {
+        self.early_bytes + self.inbuf.len() - self.inbuf_head
     }
 
     /// Sends a client authentication request for `method`.
@@ -652,7 +685,18 @@ impl Transport {
 
     fn close(&mut self, closed: Closed) {
         self.phase = Phase::Closed;
+        self.early.clear();
+        self.early_bytes = 0;
         self.actions.push(Action::Closed(closed));
+    }
+
+    fn peer_disconnected(&mut self, disconnect: Disconnect) {
+        let phase = self.phase;
+        self.close(Closed::Peer {
+            reason: DisconnectReason::from_code(disconnect.reason),
+            description: disconnect.description,
+            phase,
+        });
     }
 
     /// Ends the connection because of `error`, telling the peer first when the stream is open.
@@ -698,7 +742,25 @@ impl Transport {
 
     /// Handles everything complete in `inbuf[*consumed..]`, advancing `consumed` past it.
     fn drain_from(&mut self, inbuf: &mut Vec<u8>, consumed: &mut usize) {
-        while self.phase != Phase::Closed && !self.waiting() {
+        while self.phase != Phase::Closed {
+            if self.auth_pending() {
+                if self.take_early(inbuf, consumed) {
+                    continue;
+                }
+                return;
+            }
+            if self.waiting() {
+                return;
+            }
+            match self.early.pop_front() {
+                Some(Ok(packet)) => {
+                    self.early_bytes -= packet.used;
+                    self.handle(&packet.payload, packet.seq, false);
+                    continue;
+                }
+                Some(Err((reason, error))) => return self.fail(reason, error),
+                None => {}
+            }
             if !self.version_done {
                 match version::take_line(inbuf, &mut self.version_budget) {
                     Ok(Line::Incomplete) => return,
@@ -714,34 +776,86 @@ impl Transport {
                 }
                 continue;
             }
-            let start = *consumed;
-            let opened = match self.opening.open(&mut inbuf[start..], self.in_seq) {
-                Ok(Some(opened)) => opened,
+            match self.take_packet(inbuf, consumed) {
+                Ok(Some(packet)) => self.handle(&inbuf[packet.payload], packet.seq, packet.first),
                 Ok(None) => return,
-                Err(OpenError::Malformed) => {
-                    return self.fail(DisconnectReason::PROTOCOL_ERROR, Error::MalformedPacket);
-                }
-                Err(OpenError::Mac) => {
-                    return self.fail(DisconnectReason::MAC_ERROR, Error::MacMismatch);
-                }
-            };
-            *consumed += opened.used;
-            let seq = self.in_seq;
-            self.in_since_keys += 1;
-            if (!self.first_kex_done && seq == u32::MAX)
-                || self.in_since_keys > u64::from(u32::MAX) + 1
-            {
-                return self.fail(DisconnectReason::PROTOCOL_ERROR, Error::SequenceWrap);
+                Err((reason, error)) => return self.fail(reason, error),
             }
-            self.in_seq = seq.wrapping_add(1);
-            let first = self.packets_received == 0;
-            self.packets_received += 1;
-            let payload = &inbuf[start + opened.payload.start..start + opened.payload.end];
-            self.in_bytes += payload.len() as u64;
-            self.dispatch(payload, seq, first);
-            if self.in_bytes > self.rekey_bytes(true) || self.in_since_keys >= REKEY_PACKETS {
-                self.start_rekey();
+        }
+    }
+
+    fn take_early(&mut self, inbuf: &mut [u8], consumed: &mut usize) -> bool {
+        let readable = match self.early.back() {
+            Some(Ok(last)) => last.payload[0] != number::NEWKEYS,
+            Some(Err(_)) => false,
+            None => true,
+        };
+        if !readable {
+            return false;
+        }
+        let packet = match self.take_packet(inbuf, consumed) {
+            Ok(Some(packet)) => packet,
+            Ok(None) => return false,
+            Err(unreadable) => {
+                self.early.push_back(Err(unreadable));
+                return false;
             }
+        };
+        let payload = &inbuf[packet.payload];
+        if payload[0] == number::DISCONNECT
+            && let Ok(Message::Disconnect(d)) = Message::decode(payload)
+        {
+            self.peer_disconnected(d);
+            return true;
+        }
+        self.early_bytes += packet.used;
+        self.early.push_back(Ok(Early {
+            payload: Zeroizing::new(payload.to_vec()),
+            used: packet.used,
+            seq: packet.seq,
+        }));
+        true
+    }
+
+    fn take_packet(
+        &mut self,
+        inbuf: &mut [u8],
+        consumed: &mut usize,
+    ) -> Result<Option<Arrived>, Unreadable> {
+        let start = *consumed;
+        let opened = match self.opening.open(&mut inbuf[start..], self.in_seq) {
+            Ok(Some(opened)) => opened,
+            Ok(None) => return Ok(None),
+            Err(OpenError::Malformed) => {
+                return Err((DisconnectReason::PROTOCOL_ERROR, Error::MalformedPacket));
+            }
+            Err(OpenError::Mac) => {
+                return Err((DisconnectReason::MAC_ERROR, Error::MacMismatch));
+            }
+        };
+        *consumed += opened.used;
+        let seq = self.in_seq;
+        self.in_since_keys += 1;
+        if (!self.first_kex_done && seq == u32::MAX) || self.in_since_keys > u64::from(u32::MAX) + 1
+        {
+            return Err((DisconnectReason::PROTOCOL_ERROR, Error::SequenceWrap));
+        }
+        self.in_seq = seq.wrapping_add(1);
+        let first = self.packets_received == 0;
+        self.packets_received += 1;
+        Ok(Some(Arrived {
+            payload: start + opened.payload.start..start + opened.payload.end,
+            used: opened.used,
+            seq,
+            first,
+        }))
+    }
+
+    fn handle(&mut self, payload: &[u8], seq: u32, first: bool) {
+        self.in_bytes += payload.len() as u64;
+        self.dispatch(payload, seq, first);
+        if self.in_bytes > self.rekey_bytes(true) || self.in_since_keys >= REKEY_PACKETS {
+            self.start_rekey();
         }
     }
 
@@ -904,14 +1018,7 @@ impl Transport {
             }
         };
         match message {
-            Message::Disconnect(d) => {
-                let phase = self.phase;
-                self.close(Closed::Peer {
-                    reason: DisconnectReason::from_code(d.reason),
-                    description: d.description,
-                    phase,
-                })
-            }
+            Message::Disconnect(d) => self.peer_disconnected(d),
             Message::Ping(p) => self.send(&Message::Pong(Pong::new(p.data))),
             Message::Pong(_) => {}
             m @ (Message::GlobalRequest(_)

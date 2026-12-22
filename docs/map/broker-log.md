@@ -34,7 +34,7 @@ The same events as Go, in Go's words:
 - **The caller:** written as Go's `Identity.String` and `Chain.String` write it: `pid=` and `image=` (or why not), `session=`, `user=` on Windows, then `chain=`, each link's terminal as `tty=` on macOS, and why the walk stopped (`Caller::described`).
 - **Handshakes:**
   - `downstream handshake timed out after 3m0s`;
-  - `downstream handshake failed`, then what each side offered: the version line and the KEXINIT name-lists. These are kept from the first 16 KiB each way until authentication, as Go's `kexRecorder` keeps them.
+  - `downstream handshake failed`, also for a client that leaves while its password is judged or the upstream is dialled (#134), then what each side offered: the version line and the KEXINIT name-lists. These are kept from the first 16 KiB each way until authentication, as Go's `kexRecorder` keeps them.
 - **The end of a connection:** `closed` with `live` and `reason`.
   - `clean` when the client closed the stream.
   - `error` when it sent `SSH_MSG_DISCONNECT`, or a write failed. x/crypto turns a disconnect into an error that is not `io.EOF` (`transport.go` `readPacket`), so Go's `Wait` reports it that way.

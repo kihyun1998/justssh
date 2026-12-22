@@ -91,8 +91,7 @@ fn the_client_offers_ext_info_c_and_then_the_strict_kex_marker() {
     );
 }
 
-#[test]
-fn the_host_key_is_judged_before_the_client_sends_new_keys() {
+fn client_before_the_host_key() -> (Client, Vec<u8>) {
     let (mut server, mut client) = (server(), client());
     let (mut s, mut c) = (Out::default(), Out::default());
     collect(server.process(Event::Connected), &mut s);
@@ -102,8 +101,14 @@ fn the_host_key_is_judged_before_the_client_sends_new_keys() {
     collect(client.process(Event::Received(&s.bytes)), &mut c);
     let s_sent = s.bytes.len();
     collect(server.process(Event::Received(&c.bytes[c_sent..])), &mut s);
+    (client, s.bytes.split_off(s_sent))
+}
 
-    let actions = client.process(Event::Received(&s.bytes[s_sent..]));
+#[test]
+fn the_host_key_is_judged_before_the_client_sends_new_keys() {
+    let (mut client, answer) = client_before_the_host_key();
+
+    let actions = client.process(Event::Received(&answer));
     let keys: Vec<_> = actions
         .iter()
         .filter_map(|a| match a {
@@ -133,17 +138,21 @@ fn the_host_key_is_judged_before_the_client_sends_new_keys() {
 }
 
 #[test]
+fn a_disconnect_while_the_host_key_is_judged_waits_for_the_verdict() {
+    let (mut client, answer) = client_before_the_host_key();
+    let reply = &answer[..4 + u32::from_be_bytes(answer[..4].try_into().unwrap()) as usize];
+    let bye = Message::Disconnect(justssh_wire::Disconnect::new(11, "bye", "")).encode();
+
+    let actions = client.process(Event::Received(&[reply, &plain_packet(&bye)].concat()));
+    assert!(matches!(actions[..], [Action::VerifyHostKey { .. }]));
+    let actions = client.process(Event::HostKeyAccepted);
+    assert!(matches!(closed(&actions), Some(Closed::Peer { .. })));
+}
+
+#[test]
 fn a_rejected_host_key_ends_the_connection() {
-    let (mut server, mut client) = (server(), client());
-    let (mut s, mut c) = (Out::default(), Out::default());
-    collect(server.process(Event::Connected), &mut s);
-    collect(client.process(Event::Connected), &mut c);
-    collect(server.process(Event::Received(&c.bytes)), &mut s);
-    let c_sent = c.bytes.len();
-    collect(client.process(Event::Received(&s.bytes)), &mut c);
-    let s_sent = s.bytes.len();
-    collect(server.process(Event::Received(&c.bytes[c_sent..])), &mut s);
-    client.process(Event::Received(&s.bytes[s_sent..]));
+    let (mut client, answer) = client_before_the_host_key();
+    client.process(Event::Received(&answer));
 
     let actions = client.process(Event::HostKeyRejected);
     assert_eq!(

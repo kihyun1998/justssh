@@ -179,3 +179,36 @@ fn a_kept_partial_success_keeps_none_and_the_methods_left_out_from_the_consumer(
         "{seen:?}"
     );
 }
+
+#[test]
+fn a_kept_disconnect_behind_a_second_request_ends_the_connection_before_the_verdict() {
+    let seen = kept_transport("disconnect-while-a-password-is-judged-ends-the-connection");
+    assert!(
+        matches!(
+            seen.as_slice(),
+            [
+                Action::PasswordRequest(_),
+                Action::Closed(Closed::Peer { .. })
+            ]
+        ),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_kept_disconnect_behind_a_key_change_is_not_expected_before_the_verdict() {
+    let seen = kept_transport("disconnect-behind-a-key-change-while-a-password-is-judged-waits");
+    assert!(
+        matches!(
+            seen.as_slice(),
+            [
+                Action::PasswordRequest(_),
+                Action::Closed(Closed::Local {
+                    error: Error::UnexpectedMessage { number: 21 },
+                    ..
+                })
+            ]
+        ),
+        "{seen:?}"
+    );
+}

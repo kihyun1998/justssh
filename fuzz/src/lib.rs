@@ -7,7 +7,8 @@ mod common;
 
 use justssh::requests::{Env, Exec, ExitSignal, ExitStatus, PtyReq, Shell, Subsystem};
 use justssh::{
-    Action, AuthMethods, Client, DisconnectReason, Event, InfoRequest, Phase, Prompt, Server,
+    Action, AuthMethods, Client, Closed, DisconnectReason, Event, InfoRequest, Phase, Prompt,
+    Server,
 };
 use justssh_wire::{Message, Reader};
 
@@ -252,6 +253,29 @@ fn consume(
     }
 }
 
+fn arrive_unjudged(server: &mut Server, sender: &mut Sender, input: &mut Input<'_>) -> Vec<Action> {
+    let mut keys_change = false;
+    while let Some(payload) = input.payload() {
+        keys_change |= payload[0] == 21;
+        let left = !keys_change && matches!(Message::decode(payload), Ok(Message::Disconnect(_)));
+        let actions = server.process(Event::Received(&sender.packet(payload)));
+        if left {
+            assert!(
+                matches!(actions[..], [Action::Closed(Closed::Peer { .. })]),
+                "a disconnect during a verdict: {actions:?}"
+            );
+            return actions;
+        }
+        assert!(
+            actions.is_empty(),
+            "a message was handled before the verdict: {payload:x?} {actions:?}"
+        );
+    }
+    let mut actions = server.process(Event::AuthRejected);
+    actions.retain(|a| !matches!(a, Action::Write(_)));
+    actions
+}
+
 /// Puts one side of a connection where the first byte of `data` says, sends it the messages the
 /// rest of `data` holds, and checks that a message the side does not take there ends the
 /// connection, that an unknown one after authentication is answered with `UNIMPLEMENTED`, and
@@ -386,6 +410,12 @@ pub fn transport(data: &[u8]) -> Vec<Action> {
             let (Endpoint::Server(server), Some(c)) = (&mut receiver, input.byte()) else {
                 return seen;
             };
+            if c / 64 % 2 == 1 {
+                let actions = arrive_unjudged(server, &mut sender, &mut input);
+                expected.check(&actions);
+                seen.extend(actions);
+                return seen;
+            }
             let next;
             (next, actions) = consume(server, c, round, &mut expected);
             state = next.unwrap_or(state);

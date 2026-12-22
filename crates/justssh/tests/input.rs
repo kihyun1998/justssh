@@ -4,6 +4,7 @@ mod common;
 
 use common::{CLIENT_USER, TestRng, pump, server_with};
 use justssh::{Action, Client, ClientConfig, Event, Zeroizing};
+use justssh_wire::Message;
 
 const PASSWORD: &[u8] = b"correct horse battery staple";
 
@@ -56,6 +57,36 @@ fn a_password_is_not_left_in_the_input_buffer_under_any_cipher() {
             "{cipher} {mac}: the password is still in the input buffer"
         );
     }
+}
+
+#[test]
+fn a_password_sent_while_another_is_judged_is_not_left_in_the_input_buffer() {
+    let (mut server, mut client) = common::at_auth();
+    client.set_raw_receive(true);
+    let mut request = writes(client.auth_password(Zeroizing::new(b"first".to_vec())));
+    let mut data = vec![0, 0, 0, 0, PASSWORD.len() as u8];
+    data.extend(PASSWORD);
+    let next = justssh_wire::UserauthRequest::new(
+        CLIENT_USER.to_vec(),
+        "ssh-connection",
+        "password",
+        data,
+    );
+    let next = writes(client.send_raw(&Message::UserauthRequest(next).encode()));
+    request.extend(&next);
+    request.extend(&writes(client.send_raw(&[2, 0, 0, 0, 0]))[..3]);
+    let handled = server.process(Event::Received(&request));
+    assert!(matches!(handled[..], [Action::PasswordRequest(_)]));
+    let held = server.input_held();
+    assert!(held.len() >= next.len(), "{} bytes held", held.len());
+    assert!(!held.windows(PASSWORD.len()).any(|w| w == PASSWORD));
+    let handled = server.process(Event::AuthRejected);
+    assert!(
+        handled
+            .iter()
+            .any(|a| matches!(a, Action::PasswordRequest(r) if r.password() == PASSWORD)),
+        "{handled:?}"
+    );
 }
 
 #[test]

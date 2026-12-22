@@ -415,6 +415,27 @@ fn a_threshold_on_one_side_rekeys_on_what_that_side_receives() {
 }
 
 #[test]
+fn a_rekey_the_client_starts_while_its_password_is_judged_runs_after_the_verdict() {
+    let (mut server, mut client) = common::at_auth();
+    let mut up = client.auth_password(Zeroizing::new(b"pw".to_vec()));
+    up.extend(client.rekey());
+    let s = settle(&mut server, &mut client, up, Vec::new());
+    assert_eq!(s.verdicts, 0);
+    assert!(
+        matches!(s.server[..], [Action::PasswordRequest(_)]),
+        "{:?}",
+        s.server
+    );
+    let accepted = server.process(Event::AuthAccepted);
+    let s = settle(&mut server, &mut client, Vec::new(), accepted);
+    assert_eq!(s.verdicts, 1);
+    assert_eq!(server.phase(), Phase::Connected);
+    assert_eq!(client.phase(), Phase::Connected);
+    let (at_client, _) = open(&mut server, &mut client);
+    assert!(client.channel_info(at_client).is_some());
+}
+
+#[test]
 fn an_authentication_request_after_the_servers_kexinit_waits_for_the_exchange() {
     let (mut server, mut client) = (server(), client());
     let (s, c) = pump(&mut server, &mut client, usize::MAX);
